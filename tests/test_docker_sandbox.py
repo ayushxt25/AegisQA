@@ -2,20 +2,23 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import unittest
 import uuid
 
 from backend.agent_contracts import FIXTURE_ORIGIN, FIXTURE_URL, FixtureAgentRequest
-from backend.docker_sandbox import DockerContainmentError, DockerExecutionInterrupted, DockerSandbox, DockerSandboxLimits, FixtureExecutionRequest, _parse_agent_result
+from backend.docker_sandbox import DockerContainmentError, DockerExecutionInterrupted, DockerSandbox, DockerSandboxLimits, FixtureExecutionRequest, _parse_agent_result, _validate_brokered_actions
+from backend.planning import FakePlanningProvider, PlanningBroker
+from agent_runtime.actions import ActionKind, BrowserAction
 
 
-def _agent_request(scenario="fixture_increment_v1", budget=3):
+def _agent_request(scenario="fixture_increment_v1", budget=3, deadline_ms=30000):
     ids = [str(uuid.uuid4()) for _ in range(5)]
     return FixtureAgentRequest.from_dict({
         "schema_version": "1.0", "project_id": ids[0], "execution_job_id": ids[1], "execution_attempt_id": ids[2],
         "browser_target_version_id": ids[3], "test_definition_version_id": ids[4],
         "fixture_identity": "aegisqa-controlled-fixture", "allowed_origin": FIXTURE_ORIGIN,
-        "scenario_id": scenario, "action_budget": budget, "model_call_budget": 0, "deadline_ms": 30000,
+        "scenario_id": scenario, "action_budget": budget, "model_call_budget": 0, "deadline_ms": deadline_ms,
         "action_policy": {"allowed_urls": [FIXTURE_URL], "allowed_click_targets": ["#increment"], "allowed_fill_targets": [], "allowed_inspect_targets": []},
     })
 
@@ -43,6 +46,32 @@ class DockerSandboxUnitTests(unittest.TestCase):
         sandbox = DockerSandbox("sha256:" + "a" * 64, docker_binary="docker")
         with self.assertRaises(DockerContainmentError):
             sandbox.run_agent_fixture("sha256:" + "a" * 64, bad)
+
+    def test_brokered_start_waits_for_docker_registration_before_verification(self):
+        sandbox = DockerSandbox("sha256:" + "a" * 64, docker_binary="docker")
+        calls = []
+        def run(args, timeout, check=True):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 1 if len(calls) == 1 else 0, "", "")
+        sandbox._run = run
+        verified = []
+        sandbox._verify_effective = lambda name, network: verified.append((name, network))
+        class Process:
+            def poll(self):
+                return None
+        process = Process()
+        sandbox._verify_brokered_start("aegisqa-sandbox-" + "a" * 24, "aegisqa-fixture-network-" + "b" * 24, process)
+        self.assertEqual(1, len(verified))
+
+    def test_brokered_result_cannot_report_ungranted_or_replayed_actions(self):
+        authorized = [BrowserAction(ActionKind.NAVIGATE, FIXTURE_URL), BrowserAction(ActionKind.CLICK, "#increment")]
+        _validate_brokered_actions({"actions": [{"kind": "navigate", "outcome": "executed"}, {"kind": "click", "outcome": "executed"}]}, authorized)
+        for actions in (
+            [{"kind": "navigate", "outcome": "executed"}, {"kind": "fill", "outcome": "executed"}],
+            [{"kind": "navigate", "outcome": "executed"}] * 3,
+        ):
+            with self.assertRaises(DockerContainmentError):
+                _validate_brokered_actions({"actions": actions}, authorized)
 
 
 @unittest.skipUnless(os.environ.get("AEGISQA_RUN_DOCKER_CONTAINMENT_TESTS") == "true", "set AEGISQA_RUN_DOCKER_CONTAINMENT_TESTS=true")
@@ -117,6 +146,41 @@ class DockerSandboxIntegrationTests(unittest.TestCase):
         exhausted = self.sandbox.run_agent_fixture(fixture, _agent_request(budget=1))
         self.assertEqual("budget_exhausted", exhausted.payload["completion"])
         self.assertEqual("", self.sandbox._run(["ps", "--all", "--filter", "label=com.aegisqa.owner=fixture-boundary", "--format", "{{.Names}}"], timeout=5).stdout.strip())
+
+    def test_brokered_agent_runs_fake_provider_without_parent_secrets(self):
+        fixture = os.environ.get("AEGISQA_FIXTURE_IMAGE_ID", "")
+        if not fixture:
+            self.skipTest("set AEGISQA_FIXTURE_IMAGE_ID to the locally built sha256 fixture image ID")
+        def proposal(request):
+            kind, target = ("navigate", FIXTURE_URL) if request.step_index == 0 else ("click", "#increment")
+            return {"type": "planning_response", "schema_version": "1.0", "planning_request_id": request.planning_request_id,
+                    "project_id": request.project_id, "execution_job_id": request.execution_job_id,
+                    "execution_attempt_id": request.execution_attempt_id, "step_index": request.step_index,
+                    "proposal": {"kind": kind, "target": target, "value": None}}
+        previous = os.environ.get("GEMINI_API_KEY")
+        os.environ["GEMINI_API_KEY"] = "must-not-enter-container"
+        try:
+            result = self.sandbox.run_brokered_agent_fixture(fixture, _agent_request(), 3, PlanningBroker(FakePlanningProvider([proposal, proposal])))
+        finally:
+            if previous is None:
+                os.environ.pop("GEMINI_API_KEY", None)
+            else:
+                os.environ["GEMINI_API_KEY"] = previous
+        self.assertEqual("assertion_passed", result.payload["completion"])
+        self.assertTrue(result.payload["assertion_verified"])
+        self.assertEqual(2, len(result.payload["planning_provenance"]))
+        self.assertIsNone(result.payload["planning_failure_category"])
+        self.assertEqual("", self.sandbox._run(["ps", "--all", "--filter", "label=com.aegisqa.owner=fixture-boundary", "--format", "{{.Names}}"], timeout=5).stdout.strip())
+
+    def test_agent_timeout_cancellation_and_lease_loss_clean_owned_resources(self):
+        fixture = os.environ.get("AEGISQA_FIXTURE_IMAGE_ID", "")
+        if not fixture:
+            self.skipTest("set AEGISQA_FIXTURE_IMAGE_ID to the locally built sha256 fixture image ID")
+        for reason, kwargs in (("timed_out", {}), ("cancelled", {"cancellation_requested": lambda: True}), ("lease_lost", {"lease_valid": lambda: False})):
+            with self.assertRaises(DockerExecutionInterrupted) as interrupted:
+                self.sandbox.run_agent_fixture(fixture, _agent_request("fixture_timeout_v1", deadline_ms=1000), **kwargs)
+            self.assertEqual(reason, str(interrupted.exception))
+            self.assertEqual("", self.sandbox._run(["ps", "--all", "--filter", "label=com.aegisqa.owner=fixture-boundary", "--format", "{{.Names}}"], timeout=5).stdout.strip())
 
     def test_playwright_timeout_removes_owned_resources(self):
         fixture = os.environ.get("AEGISQA_FIXTURE_IMAGE_ID", "")

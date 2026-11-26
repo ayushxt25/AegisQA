@@ -10,11 +10,14 @@ from backend.database import DatabaseManager
 from backend.errors import SafeApiError
 from backend.models import BrowserTargetVersion, ExecutionAttempt, ExecutionClassification, ExecutionEvent, ExecutionEvidence, ExecutionJob, MembershipRole, ProjectMembership, TestDefinitionVersion, User
 from backend.targets import _url_in_target
+from backend.agent_contracts import SCENARIOS
 
 _TERMINAL = {"succeeded", "failed", "cancelled", "timed_out", "recovery_required"}
 _OPERATORS = {MembershipRole.ADMINISTRATOR.value, MembershipRole.OPERATOR.value}
 _IDEMPOTENCY_CONSTRAINT = "uq_execution_jobs_project_idempotency"
 _RETRY_PARENT_CONSTRAINT = "uq_execution_jobs_retry_parent"
+DURABLE_GEMINI_FIXTURE_MODE = "controlled_fixture_durable_gemini"
+_PROVIDER_SELECTION_FIELDS = frozenset(("provider", "model", "response_mode", "api_key", "planning_budget"))
 
 class ExecutionService:
     def __init__(self, database: DatabaseManager) -> None:
@@ -22,6 +25,21 @@ class ExecutionService:
 
     def submit(self, actor: User, project_id: str, key: str, request: dict):
         request = _normalize_request(request)
+        return self._submit_normalized(actor, project_id, key, request)
+
+    def submit_durable_gemini_fixture(self, actor: User, project_id: str, key: str, scenario_id: str, target_version_id, definition_version_id, deadline_seconds: int):
+        """Server-only binder; no public router exposes provider selection."""
+        if scenario_id not in SCENARIOS or not isinstance(deadline_seconds, int) or not 1 <= deadline_seconds <= 30:
+            raise SafeApiError(422, "validation_error", "Request validation failed.")
+        request = {
+            "schema_version": "1.0.0", "deadline_seconds": deadline_seconds,
+            "orchestration": {"mode": DURABLE_GEMINI_FIXTURE_MODE, "scenario_id": scenario_id},
+            "browser_target_version_id": target_version_id,
+            "test_definition_version_id": definition_version_id,
+        }
+        return self._submit_normalized(actor, project_id, key, _normalize_request(request, allow_durable_gemini=True))
+
+    def _submit_normalized(self, actor: User, project_id: str, key: str, request: dict):
         fingerprint = _fingerprint(request)
         try:
             with self._database.session_scope() as session:
@@ -255,13 +273,21 @@ def _fingerprint(request):
     ).hexdigest()
 
 
-def _normalize_request(request):
+def _normalize_request(request, allow_durable_gemini: bool = False):
     if not isinstance(request, dict):
         raise SafeApiError(422, "validation_error", "Request validation failed.")
     normalized = dict(request)
+    if _PROVIDER_SELECTION_FIELDS.intersection(normalized):
+        raise SafeApiError(422, "validation_error", "Request validation failed.")
     for field in ("browser_target_version_id", "test_definition_version_id"):
         if isinstance(normalized.get(field), uuid.UUID):
             normalized[field] = str(normalized[field])
+    orchestration = normalized.get("orchestration")
+    if isinstance(orchestration, dict):
+        if orchestration.get("mode") == DURABLE_GEMINI_FIXTURE_MODE and not allow_durable_gemini:
+            raise SafeApiError(422, "validation_error", "Request validation failed.")
+        if _PROVIDER_SELECTION_FIELDS.intersection(orchestration):
+            raise SafeApiError(422, "validation_error", "Request validation failed.")
     try:
         return json.loads(json.dumps(normalized, sort_keys=True, separators=(",", ":")))
     except (TypeError, ValueError):

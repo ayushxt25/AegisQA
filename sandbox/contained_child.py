@@ -155,7 +155,7 @@ def _browser_result(scenario: str) -> dict:
         }
 
 
-def _agent_result(raw_request: str) -> dict:
+def _agent_result(raw_request: str, brokered: bool = False) -> dict:
     """Validate the parent packet again before launching Chromium."""
     from backend.agent_contracts import AgentContractError, FixtureAgentRequest, FixtureAgentResult
     from agent_runtime.actions import ActionPolicy
@@ -170,6 +170,68 @@ def _agent_result(raw_request: str) -> dict:
     except (TypeError, ValueError, json.JSONDecodeError, AgentContractError):
         raise SystemExit(2)
     started, redirect_blocked = time.monotonic(), False
+    planning_failure_category = None
+    planning_budget = 0
+    if brokered:
+        try:
+            planning_budget = int(os.environ.get("AEGISQA_PLANNING_BUDGET", ""))
+        except ValueError:
+            raise SystemExit(2)
+        if not 1 <= planning_budget <= 3:
+            raise SystemExit(2)
+
+    class _IpcPlanner:
+        """Child side of the private stdio bridge; it owns no provider credential."""
+        def propose_action(self, state):
+            from backend.planning import PlanningRequest
+            from backend.planning_ipc import (
+                IPC_SCHEMA_VERSION, PlanningIpcError, decode_frame, encode_frame,
+                parse_parent_reply, planning_request_id,
+            )
+            sequence = len(state.action_history)
+            if sequence >= planning_budget:
+                raise RuntimeError("provider_budget_exhausted")
+            latest = state.observations[-1].data if state.observations else {}
+            elements = []
+            for element in latest.get("permitted_elements", []):
+                if isinstance(element, dict) and element.get("selector") == "#increment" and element.get("available") is True:
+                    elements.append({"tag": "button", "selector": "#increment", "visible": element.get("visible") is True, "enabled": element.get("enabled") is True})
+            history = []
+            for record in state.action_history[-3:]:
+                outcome = "executed" if record.outcome == "executed" else "failed"
+                history.append({"kind": record.action.kind.value, "outcome": outcome})
+            objectives = {
+                "fixture_increment_v1": "increment_counter_once",
+                "fixture_assertion_failure_v1": "verify_controlled_failed_assertion",
+                "fixture_timeout_v1": "verify_controlled_timeout",
+            }
+            payload = {
+                "type": "planning_request", "schema_version": "1.0",
+                "planning_request_id": planning_request_id(request.execution_attempt_id, sequence),
+                "project_id": request.project_id, "execution_job_id": request.execution_job_id,
+                "execution_attempt_id": request.execution_attempt_id,
+                "browser_target_version_id": request.browser_target_version_id,
+                "test_definition_version_id": request.test_definition_version_id,
+                "fixture_identity": "aegisqa-controlled-fixture",
+                "allowed_origin": "http://aegisqa-controlled-fixture:8080",
+                "scenario_id": request.scenario_id, "objective": objectives[request.scenario_id],
+                "step_index": sequence,
+                "observation": {"current_url_approved": latest.get("url") == _FIXTURE_URL, "permitted_elements": elements},
+                "recent_actions": history, "action_budget": request.action_budget,
+                "remaining_action_budget": state.remaining_action_budget,
+                "model_call_budget": planning_budget, "remaining_model_calls": planning_budget - sequence,
+                "remaining_deadline_ms": max(1, request.deadline_ms - int((time.monotonic() - started) * 1000)),
+            }
+            try:
+                planning_request = PlanningRequest.from_dict(payload)
+                print(encode_frame({"type": "planning_request", "schema_version": IPC_SCHEMA_VERSION, "sequence": sequence, "payload": planning_request.to_dict()}), end="", flush=True)
+                raw = input()
+                status, response = parse_parent_reply(raw, planning_request, sequence)
+            except (EOFError, PlanningIpcError, ValueError):
+                raise RuntimeError("planning_protocol_failure") from None
+            if status == "error":
+                raise RuntimeError("provider_" + response)
+            return response.action
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True, timeout=min(10_000, request.deadline_ms))
@@ -190,13 +252,16 @@ def _agent_result(raw_request: str) -> dict:
                         redirect_blocked = True
                     policy = ActionPolicy(set(request.action_policy["allowed_urls"]), set(request.action_policy["allowed_click_targets"]), set(), set())
                     expected = "Clicks: 1" if request.scenario_id != "fixture_assertion_failure_v1" else "Clicks: 2"
-                    state = AgentRunner(MockPlanner(_FIXTURE_URL), PlaywrightBrowserTool(page, policy), policy, lambda observation: observation.data.get("result") == expected).run(ExecutionState("controlled fixture assertion", request.action_budget)).state
+                    planner = _IpcPlanner() if brokered else MockPlanner(_FIXTURE_URL)
+                    state = AgentRunner(planner, PlaywrightBrowserTool(page, policy), policy, lambda observation: observation.data.get("result") == expected).run(ExecutionState("controlled fixture assertion", request.action_budget)).state
                     if request.scenario_id == "fixture_timeout_v1":
                         while True: time.sleep(0.25)
                     # A completed false deterministic assertion is authoritative
                     # over MockPlanner's later finish action.  Runtime failures
                     # before that observation remain automation failures.
                     if state.status is ExecutionStatus.BUDGET_EXHAUSTED:
+                        completion, reason = "budget_exhausted", "budget_exhausted"
+                    elif state.error and "provider_budget_exhausted" in state.error:
                         completion, reason = "budget_exhausted", "budget_exhausted"
                     elif state.assertion_result is True:
                         completion, reason = "assertion_passed", None
@@ -228,7 +293,7 @@ def _dns_forbidden(host: str) -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=("probe", "wait", "fixture_probe", "browser", "agent_browser"), required=True)
+    parser.add_argument("--mode", choices=("probe", "wait", "fixture_probe", "browser", "agent_browser", "brokered_agent_browser"), required=True)
     parser.add_argument("--scenario", choices=_BROWSER_SCENARIOS)
     args = parser.parse_args()
     if args.mode == "wait":
@@ -250,6 +315,13 @@ def main() -> int:
         if not raw_request:
             return 2
         print(json.dumps(_agent_result(raw_request), sort_keys=True), flush=True)
+        return 0
+    if args.mode == "brokered_agent_browser":
+        raw_request = os.environ.get("AEGISQA_AGENT_REQUEST")
+        if not raw_request:
+            return 2
+        payload = _agent_result(raw_request, brokered=True)
+        print(json.dumps({"type": "agent_result", "schema_version": "1.0", "payload": payload}, sort_keys=True), flush=True)
         return 0
     readonly = False
     try:

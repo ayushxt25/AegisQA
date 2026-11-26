@@ -29,7 +29,7 @@ from backend.classification import AttemptClassificationService
 from backend.config import BackendSettings, ConfigurationError, load_settings
 from backend.database import DatabaseManager, redact_database_url
 from backend.errors import SafeApiError
-from backend.executions import ExecutionService, _deadline_expression, _has_constraint
+from backend.executions import DURABLE_GEMINI_FIXTURE_MODE, ExecutionService, _deadline_expression, _has_constraint
 from backend.models import ExecutionAttempt, ExecutionClassification, ExecutionEvent, ExecutionEvidence, ExecutionJob, MembershipRole, Project, ProjectMembership, User
 from backend.projects import ProjectService
 from backend.targets import TargetContractService, normalize_target, validate_test_contract
@@ -691,7 +691,12 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
         agent_fail_detail, agent_fail_attempt, _ = self.execution_service.detail(administrator, str(project.id), str(agent_fail.id))
         self.assertEqual(("succeeded", "succeeded"), (agent_pass_detail.status, agent_pass_attempt.status))
         self.assertEqual(("failed", "failed", "fixture_assertion_failed"), (agent_fail_detail.status, agent_fail_attempt.status, agent_fail_attempt.terminal_outcome))
-        self.assertGreaterEqual(len(self.execution_service.evidence(administrator, str(project.id), str(agent_pass.id))), 3)
+        agent_pass_evidence = self.execution_service.evidence(administrator, str(project.id), str(agent_pass.id))
+        agent_fail_evidence = self.execution_service.evidence(administrator, str(project.id), str(agent_fail.id))
+        self.assertEqual({"observation", "action", "execution_log"}, {item.source for item in agent_pass_evidence})
+        self.assertEqual("assertion_passed", next(item.observed_facts["status"] for item in agent_pass_evidence if item.source == "execution_log"))
+        self.assertEqual("assertion_failed", next(item.observed_facts["status"] for item in agent_fail_evidence if item.source == "execution_log"))
+        self.assertTrue(all(item.producing_component in ("sandbox.agent_runtime", "assertion") for item in agent_pass_evidence + agent_fail_evidence))
         evidence = self.execution_service.evidence(administrator, str(project.id), str(passed.id))
         self.assertEqual(3, len(evidence))
         self.assertTrue(all(len(record.content_digest) == 64 for record in evidence))
@@ -701,6 +706,30 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
             self.execution_service.evidence(administrator, str(other.id), str(passed.id))
         self.assertEqual("not_found", denied.exception.code)
 
+    def test_brokered_fixture_worker_persists_parent_provenance(self) -> None:
+        sandbox_image, fixture_image = os.environ.get("AEGISQA_SANDBOX_IMAGE_ID"), os.environ.get("AEGISQA_FIXTURE_IMAGE_ID")
+        if not sandbox_image or not fixture_image:
+            self.skipTest("Docker fixture image IDs are required for durable fixture integration")
+        administrator = self.provisioner.provision(self._principal())
+        project = self.project_service.create(administrator, "Brokered Worker", "brokered-worker")
+        _, target = self.target_service.create_target(administrator, str(project.id), "fixture", "https://test.example", ["/qa/"])
+        self.target_service.approve_target(administrator, str(project.id), str(target.id))
+        _, definition = self.target_service.create_definition(administrator, str(project.id), "brokered-definition", "fixture", {"allowed_urls": ["https://test.example/qa/index"], "allowed_click_targets": [], "allowed_fill_targets": [], "allowed_inspect_targets": []}, {"kind": "text_equals", "selector": "#result", "expected_text": "done"})
+        worker = ExecutionWorker(_IsolatedProvisioningDatabase(self.engine), "brokered-worker", 15, fixture_sandbox=DockerSandbox(sandbox_image), fixture_image_id=fixture_image)
+        def submit(key, scenario):
+            return self.execution_service.submit(administrator, str(project.id), key, {"schema_version": "1.0.0", "deadline_seconds": 30, "orchestration": {"mode": "controlled_fixture_brokered_agent", "scenario_id": scenario}, "browser_target_version_id": target.id, "test_definition_version_id": definition.id})[0]
+        passed, failed = submit("brokered-pass", "fixture_increment_v1"), submit("brokered-fail", "fixture_assertion_failure_v1")
+        self.assertTrue(worker.process_once())
+        self.assertTrue(worker.process_once())
+        passed_detail, passed_attempt, _ = self.execution_service.detail(administrator, str(project.id), str(passed.id))
+        failed_detail, failed_attempt, _ = self.execution_service.detail(administrator, str(project.id), str(failed.id))
+        self.assertEqual(("succeeded", "succeeded"), (passed_detail.status, passed_attempt.status))
+        self.assertEqual(("failed", "failed", "fixture_assertion_failed"), (failed_detail.status, failed_attempt.status, failed_attempt.terminal_outcome))
+        evidence = self.execution_service.evidence(administrator, str(project.id), str(passed.id))
+        provider_records = [item for item in evidence if item.producing_component == "parent.planning_broker"]
+        self.assertEqual(2, len(provider_records))
+        self.assertTrue(all("provider_identifier" in item.observed_facts and "planning_request_id" in item.observed_facts for item in provider_records))
+
     def _running_claim_with_evidence(self):
         administrator = self.provisioner.provision(self._principal())
         project = self.project_service.create(administrator, "Evidence", "evidence-" + uuid.uuid4().hex[:8])
@@ -709,6 +738,50 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
         self.assertTrue(self.worker.begin(claim))
         payload = {"outcome": "assertion_passed", "assertion_verified": True, "duration_ms": 1, "observation": {"url": "http://aegisqa-controlled-fixture:8080/browser", "result": "Clicks: 1", "permitted_element_count": 1}}
         return administrator, project, job, claim, self.worker._evidence(claim, payload)
+
+    def _running_fixture_agent_claim(self, mode="controlled_fixture_agent"):
+        administrator = self.provisioner.provision(self._principal())
+        project = self.project_service.create(administrator, "Agent Recovery", "agent-recovery-" + uuid.uuid4().hex[:8])
+        _, target = self.target_service.create_target(administrator, str(project.id), "fixture", "https://test.example", ["/qa/"])
+        self.target_service.approve_target(administrator, str(project.id), str(target.id))
+        _, definition = self.target_service.create_definition(administrator, str(project.id), "agent", "fixture", {"allowed_urls": ["https://test.example/qa/index"], "allowed_click_targets": [], "allowed_fill_targets": [], "allowed_inspect_targets": []}, {"kind": "text_equals", "selector": "#result", "expected_text": "done"})
+        if mode == DURABLE_GEMINI_FIXTURE_MODE:
+            job, _, _ = self.execution_service.submit_durable_gemini_fixture(
+                administrator, str(project.id), "agent-" + uuid.uuid4().hex,
+                "fixture_increment_v1", target.id, definition.id, 30,
+            )
+        else:
+            job, _, _ = self.execution_service.submit(administrator, str(project.id), "agent-" + uuid.uuid4().hex, {"schema_version": "1.0.0", "deadline_seconds": 60, "orchestration": {"mode": mode, "scenario_id": "fixture_increment_v1"}, "browser_target_version_id": target.id, "test_definition_version_id": definition.id})
+        claim = self.worker.claim_next()
+        self.assertTrue(self.worker.begin(claim))
+        request = self.worker._fixture_agent_request(claim, mode)
+        self.assertIsNotNone(request)
+        evidence = self.worker._agent_evidence(claim, request, {"completion": "assertion_failed", "assertion_verified": False, "duration_ms": 1, "actions": [], "observation_summary": {"current_url_approved": False, "permitted_element_count": 0}})
+        return administrator, project, job, claim, request, evidence
+
+    def test_durable_gemini_failure_evidence_is_sanitized_and_recovery_preserves_mode(self):
+        administrator, project, job, claim, request, _ = self._running_fixture_agent_claim(DURABLE_GEMINI_FIXTURE_MODE)
+        provider_identity = {
+            "provider_identifier": "google_genai", "model_identifier": "gemini-2.5-flash-lite",
+            "configuration_identifier": "v1_validated_text_json_no_retry",
+        }
+        evidence = self.worker._agent_evidence(claim, request, {
+            "completion": "automation_failed", "assertion_verified": False, "actions": [],
+            "observation_summary": {"current_url_approved": False, "permitted_element_count": 0},
+            "planning_failure_category": "invalid_response",
+            "planning_failure_metadata": {"http_status": 400, "provider_code": "INVALID_ARGUMENT", "raw": "not-persisted"},
+        }, provider_identity)
+        with patch.object(self.worker, "_classify_failed_attempt"):
+            self.assertTrue(self.worker.finalize_failed(claim, "fixture_provider_failed", evidence))
+        records = self.execution_service.evidence(administrator, str(project.id), str(job.id))
+        failure = next(record for record in records if record.observed_facts.get("status") == "provider_failure")
+        self.assertEqual({"status": "provider_failure", "error": "provider_error", "http_status": 400, **provider_identity}, failure.observed_facts)
+        before = [(record.evidence_id, record.content_digest) for record in records]
+        self.assertEqual(1, AttemptClassificationService(_IsolatedProvisioningDatabase(self.engine)).recover_failed_attempts())
+        self.assertEqual(before, [(record.evidence_id, record.content_digest) for record in self.execution_service.evidence(administrator, str(project.id), str(job.id))])
+        child, _, _ = self.execution_service.retry(administrator, str(project.id), str(job.id), "durable-gemini-retry")
+        self.assertEqual(job.request_snapshot, child.request_snapshot)
+        self.assertEqual(DURABLE_GEMINI_FIXTURE_MODE, child.request_snapshot["orchestration"]["mode"])
 
     def _evidence_count(self, job_id):
         with self.engine.connect() as connection:
@@ -735,6 +808,37 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
         first = self._evidence_count(job.id)
         self.assertFalse(self.worker.finalize_succeeded(claim, evidence))
         self.assertEqual(first, self._evidence_count(job.id))
+
+    def test_agent_budget_exhaustion_is_distinct_and_not_an_assertion_defect(self):
+        administrator, project, job, claim, evidence = self._running_claim_with_evidence()
+        self.assertTrue(self.worker.finalize_agent_budget_exhausted(claim, evidence[:1]))
+        detail, attempt, events = self.execution_service.detail(administrator, str(project.id), str(job.id))
+        self.assertEqual(("failed", "failed", "agent_budget_exhausted"), (detail.status, attempt.status, attempt.terminal_outcome))
+        self.assertIn("execution_budget_exhausted", [event.category for event in events])
+        classification = self.execution_service.classification(administrator, str(project.id), str(job.id))
+        self.assertEqual("insufficient_evidence", classification.category)
+
+    def test_agent_lease_recovery_fences_stale_finalization_and_is_idempotent(self):
+        administrator, project, job, claim, _, evidence = self._running_fixture_agent_claim()
+        with self.engine.begin() as connection:
+            connection.execute(text("UPDATE execution_attempts SET lease_expires_at = CURRENT_TIMESTAMP - INTERVAL '1 second' WHERE id = :id"), {"id": claim.attempt_id})
+        self.assertEqual(1, self.worker.sweep())
+        self.assertEqual(0, self.worker.sweep())
+        self.assertFalse(self.worker.finalize_succeeded(claim, evidence))
+        detail, attempt, _ = self.execution_service.detail(administrator, str(project.id), str(job.id))
+        self.assertEqual(("recovery_required", "lost"), (detail.status, attempt.status))
+        self.assertEqual(0, self._evidence_count(job.id))
+
+    def test_agent_manual_retry_preserves_binding_and_cannot_mutate_parent_evidence(self):
+        administrator, project, job, claim, _, evidence = self._running_fixture_agent_claim()
+        self.assertTrue(self.worker.finalize_failed(claim, "fixture_assertion_failed", evidence))
+        parent_evidence = self._evidence_count(job.id)
+        child, child_attempt, _ = self.execution_service.retry(administrator, str(project.id), str(job.id), "agent-retry")
+        self.assertNotEqual(claim.attempt_id, child_attempt.id)
+        self.assertEqual((job.browser_target_version_id, job.test_definition_version_id, job.request_snapshot), (child.browser_target_version_id, child.test_definition_version_id, child.request_snapshot))
+        self.assertEqual(parent_evidence, self._evidence_count(job.id))
+        self.assertFalse(self.worker.finalize_succeeded(claim, evidence))
+        self.assertEqual(parent_evidence, self._evidence_count(job.id))
 
     def test_cancellation_or_deadline_blocks_late_success_evidence(self):
         administrator, project, job, claim, evidence = self._running_claim_with_evidence()

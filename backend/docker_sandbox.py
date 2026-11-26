@@ -8,15 +8,22 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass
 from typing import Callable, Dict, Optional
 
 from backend.agent_contracts import AgentContractError, FixtureAgentRequest, FixtureAgentResult
+from backend.planning import PlanningBroker, PlanningProviderError, PlanningResponse
+from backend.planning_ipc import (
+    IPC_SCHEMA_VERSION, PlanningIpcError, decode_frame, make_error_frame,
+    make_response_frame, validate_child_request,
+)
 
 
 _IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -251,6 +258,98 @@ class DockerSandbox:
             self.remove(sandbox); self._remove_fixture(fixture); self._remove_fixture(unapproved)
             self._remove_network(network); self._remove_network(unapproved_network)
 
+    def run_brokered_agent_fixture(
+        self, fixture_image_id: str, request: FixtureAgentRequest, planning_budget: int,
+        broker: PlanningBroker, lease_valid: Optional[Callable[[], bool]] = None,
+        cancellation_requested: Optional[Callable[[], bool]] = None,
+    ) -> DockerSandboxResult:
+        """Run the fake-provider agent over private stdio; no provider secret enters Docker."""
+        if not isinstance(request, FixtureAgentRequest) or not _IMAGE_ID.fullmatch(fixture_image_id):
+            raise ValueError("brokered fixture request or image is invalid")
+        if not isinstance(planning_budget, int) or not 1 <= planning_budget <= 3 or not isinstance(broker, PlanningBroker):
+            raise ValueError("brokered planning configuration is invalid")
+        request = FixtureAgentRequest.from_dict(request.to_dict())
+        suffix = uuid.uuid4().hex[:24]
+        network, unapproved_network = "aegisqa-fixture-network-" + suffix, "aegisqa-fixture-network-" + uuid.uuid4().hex[:24]
+        fixture, unapproved, sandbox = "aegisqa-fixture-" + suffix, "aegisqa-fixture-" + uuid.uuid4().hex[:24], "aegisqa-sandbox-" + suffix
+        started, process, lines = time.monotonic(), None, None
+        provenance, provider_failures, provider_failure_metadata, authorized_actions, seen = [], [], None, [], set()
+        try:
+            self.verify(); self._verify_image(fixture_image_id)
+            self._create_internal_network(network); self._create_internal_network(unapproved_network)
+            self._start_fixture(fixture, fixture_image_id, network, _FIXTURE_ALIAS)
+            self._start_fixture(unapproved, fixture_image_id, unapproved_network, _UNAPPROVED_ALIAS)
+            process, lines = self._start_brokered(sandbox, network, request, planning_budget)
+            self._verify_brokered_start(sandbox, network, process)
+            self._verify_network_members(network, (fixture, sandbox))
+            deadline = time.monotonic() + request.deadline_ms / 1000.0
+            while True:
+                if lease_valid is not None and not lease_valid():
+                    raise DockerExecutionInterrupted("lease_lost")
+                if cancellation_requested is not None and cancellation_requested():
+                    raise DockerExecutionInterrupted("cancelled")
+                if time.monotonic() >= deadline:
+                    raise DockerExecutionInterrupted("timed_out")
+                try:
+                    raw = lines.get(timeout=0.05)
+                except queue.Empty:
+                    if process.poll() is not None:
+                        raise DockerContainmentError("brokered agent sandbox exited without a result")
+                    continue
+                if raw is None:
+                    raise DockerContainmentError("brokered agent IPC stream ended")
+                if len(raw.encode("utf-8")) > 12288:
+                    raise DockerContainmentError("brokered agent IPC message exceeded limit")
+                try:
+                    frame = decode_frame(raw, "planning_request")
+                except PlanningIpcError:
+                    payload = _parse_brokered_result(raw, request)
+                    if process.wait(timeout=5) != 0:
+                        raise DockerContainmentError("brokered agent sandbox exited abnormally")
+                    _validate_brokered_actions(payload, authorized_actions)
+                    payload["planning_provenance"] = provenance
+                    payload["planning_failure_category"] = provider_failures[-1] if provider_failures else None
+                    payload["planning_failure_metadata"] = provider_failure_metadata
+                    return DockerSandboxResult(sandbox, payload, time.monotonic() - started)
+                sequence = frame["sequence"]
+                if sequence in seen or sequence >= planning_budget:
+                    raise DockerContainmentError("brokered agent IPC request was duplicate or out of budget")
+                seen.add(sequence)
+                try:
+                    planning_request = validate_child_request(frame["payload"], request, planning_budget, sequence)
+                    decision = broker.propose(planning_request)
+                    reply = make_response_frame(sequence, PlanningResponse(decision.action), planning_request)
+                    provenance.append(decision.provenance.to_dict())
+                    authorized_actions.append(decision.action)
+                except PlanningProviderError as error:
+                    reply = make_error_frame(sequence, error.category)
+                    provider_failures.append(error.category)
+                    provider_failure_metadata = error.safe_metadata()
+                except (PlanningIpcError, ValueError):
+                    raise DockerContainmentError("brokered agent planning request was invalid") from None
+                if lease_valid is not None and not lease_valid():
+                    raise DockerExecutionInterrupted("lease_lost")
+                if cancellation_requested is not None and cancellation_requested():
+                    raise DockerExecutionInterrupted("cancelled")
+                if time.monotonic() >= deadline:
+                    raise DockerExecutionInterrupted("timed_out")
+                try:
+                    process.stdin.write(reply); process.stdin.flush()
+                except (BrokenPipeError, OSError):
+                    raise DockerContainmentError("brokered agent IPC response failed") from None
+        finally:
+            self.remove(sandbox)
+            if process is not None:
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill(); process.wait(timeout=5)
+                for stream in (process.stdin, process.stdout):
+                    if stream is not None:
+                        stream.close()
+            self._remove_fixture(fixture); self._remove_fixture(unapproved)
+            self._remove_network(network); self._remove_network(unapproved_network)
+
     def _wait_for_browser(self, name: str, timeout_seconds: float, lease_valid, cancellation_requested) -> str:
         deadline = time.monotonic() + timeout_seconds
         while True:
@@ -301,6 +400,44 @@ class DockerSandbox:
         if scenario is not None:
             args.extend(["--scenario", scenario])
         self._run(args, timeout=10)
+
+    def _start_brokered(self, name: str, network: str, request: FixtureAgentRequest, planning_budget: int):
+        args = [self._docker, "run", "--rm", "--interactive", "--name", name, "--label", _OWNER_LABEL,
+                "--pull", "never", "--network", network, "--read-only",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,size=%d" % self._limits.tmpfs_bytes,
+                "--shm-size", str(self._limits.shm_bytes), "--user", "65532:65532",
+                "--security-opt", "no-new-privileges:true", "--cap-drop", "ALL",
+                "--pids-limit", str(self._limits.pids_limit), "--memory", str(self._limits.memory_bytes),
+                "--cpus", str(self._limits.cpu_count), "--env", "PYTHONDONTWRITEBYTECODE=1", "--env", "HOME=/tmp",
+                "--env", "AEGISQA_AGENT_REQUEST=" + json.dumps(request.to_dict(), sort_keys=True, separators=(",", ":")),
+                "--env", "AEGISQA_PLANNING_BUDGET=%d" % planning_budget,
+                self._image_id, "--mode", "brokered_agent_browser"]
+        try:
+            process = subprocess.Popen(args, shell=False, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, text=True, bufsize=1,
+                                       env={"PATH": os.environ.get("PATH", ""), "SYSTEMROOT": os.environ.get("SYSTEMROOT", "")})
+        except OSError as error:
+            raise DockerContainmentUnavailable("Docker command is unavailable") from error
+        def _read_lines():
+            for line in process.stdout:
+                lines.put(line.rstrip("\r\n"))
+            lines.put(None)
+        lines = queue.Queue()
+        threading.Thread(target=_read_lines, daemon=True).start()
+        return process, lines
+
+    def _verify_brokered_start(self, name: str, network: str, process) -> None:
+        """Wait only for Docker registration; distinguish safe startup failure states."""
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            inspect = self._run(["inspect", name], timeout=1, check=False)
+            if inspect.returncode == 0:
+                self._verify_effective(name, network)
+                return
+            if process.poll() is not None:
+                raise DockerContainmentError("brokered sandbox exited before containment verification")
+            time.sleep(0.025)
+        raise DockerContainmentError("brokered sandbox was not registered for containment verification")
 
     def _verify_effective(self, name: str, network: str = "none") -> None:
         raw = self._run(["inspect", name], timeout=5).stdout
@@ -492,6 +629,28 @@ def _parse_agent_result(output: str, request: FixtureAgentRequest) -> Dict[str, 
         "duration_ms": result.duration_ms, "safe_failure_reason": result.safe_failure_reason,
         "actions": list(result.actions), "observation_summary": result.observation_summary,
     }
+
+
+def _parse_brokered_result(output: str, request: FixtureAgentRequest) -> Dict[str, object]:
+    try:
+        value = json.loads(output)
+    except (TypeError, ValueError, json.JSONDecodeError) as error:
+        raise DockerContainmentError("brokered agent sandbox returned an invalid result") from error
+    if not isinstance(value, dict) or frozenset(value) != {"type", "schema_version", "payload"}:
+        raise DockerContainmentError("brokered agent sandbox returned an invalid result")
+    if value.get("type") != "agent_result" or value.get("schema_version") != IPC_SCHEMA_VERSION:
+        raise DockerContainmentError("brokered agent sandbox returned an invalid result")
+    return _parse_agent_result(json.dumps(value["payload"], sort_keys=True, separators=(",", ":")), request)
+
+
+def _validate_brokered_actions(payload: Dict[str, object], authorized_actions) -> None:
+    """An untrusted child may report only a prefix of parent-authorized actions."""
+    actions = payload.get("actions")
+    if not isinstance(actions, list) or len(actions) > len(authorized_actions):
+        raise DockerContainmentError("brokered agent reported unauthorized actions")
+    for reported, authorized in zip(actions, authorized_actions):
+        if not isinstance(reported, dict) or reported.get("kind") != authorized.kind.value:
+            raise DockerContainmentError("brokered agent reported unauthorized actions")
 
 
 _NETWORK_PROBES = (

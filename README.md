@@ -1,6 +1,6 @@
-# AegisQA — Phase 0 feasibility experiments
+# AegisQA — controlled browser-execution foundation
 
-AegisQA Phase 0 is a set of small, local Python/Playwright experiments for an evidence-driven browser-testing platform. It is not a product service and does not claim autonomous testing, production readiness, or secure hosted browser execution.
+AegisQA contains Phase 0 feasibility experiments and an in-progress Phase 1 control plane for an evidence-driven browser-testing platform. It is not production-ready and does not enable public or arbitrary-target browser execution.
 
 ## Implemented Phase 0 capabilities
 
@@ -11,11 +11,11 @@ AegisQA Phase 0 is a set of small, local Python/Playwright experiments for an ev
 - Deterministic evidence-based failure classification with conservative `INSUFFICIENT_EVIDENCE` behavior when evidence is missing, invalid, contradictory, or untrusted.
 - Controlled F01–F06 browser evaluation for missing/disabled targets, incorrect results, local HTTP 503, declared delay profiles, and ambiguous evidence. The verified Windows/Chromium result is documented as a controlled local experiment, not a real-world reliability claim.
 
-## Phase 1 backend foundation
+## Current Phase 1 implementation boundary
 
-P1.2 extends the FastAPI foundation under `backend/` with a synchronous SQLAlchemy/PostgreSQL engine manager, short-lived transaction-scoped sessions, and Alembic migrations for users, projects, and project memberships. It does **not** implement authentication, project APIs, execution jobs, queues, workers, or browser execution.
+`backend/` now implements FastAPI health endpoints, OIDC bearer verification, project RBAC, approved target and immutable test-definition versions, PostgreSQL/Alembic persistence, execution submission/history/cancel/manual-retry APIs, a lease-fenced PostgreSQL worker, attempt-scoped sanitized evidence, and deterministic classification recovery. It also supports Docker-contained Chromium and bounded fake-provider fixture modes. A separate default-disabled durable Gemini fixture mode exists, but remains controlled-fixture-only.
 
-There is still no authentication/authorization, durable job queue, browser-worker sandbox, remote-target egress enforcement, Docker Compose configuration, frontend, public execution endpoint, or production artifact store. The optional Gemini experiment is not an MVP product dependency.
+Not implemented: a frontend, artifact store/retention worker, audit-log or rate-limit system, production secret management, secure remote HTTPS target egress, cloud deployment, credentialed testing, or public browser automation. Gemini is optional and never an authority for assertions or terminal status.
 
 Read the design records before treating these experiments as a product architecture:
 
@@ -27,9 +27,9 @@ Read the design records before treating these experiments as a product architect
 ## Requirements
 
 - Windows, macOS, or Linux
-- Python 3.8 or later for the local/mock experiments
+- Python 3.8 or later for the original local/mock experiments
 - Internet access once to download Playwright's Chromium binary
-- Python 3.9 or later only when enabling the optional Gemini SDK
+- Python 3.10 or later for the current Phase 1 backend with `google-genai`
 
 ## Setup and P0.1 browser experiment (PowerShell)
 
@@ -184,7 +184,7 @@ $env:AEGISQA_RUN_DOCKER_CONTAINMENT_TESTS = "true"
 python -m unittest tests.test_docker_sandbox -v
 ```
 
-This is limited to controlled local fixtures. It does not connect P1.4 jobs, permit approved public targets, or enable general browser execution.
+This is limited to controlled local fixtures. P1.5-D1 later connects this exact path to durable jobs; it still does not permit approved public targets or general browser execution.
 
 ## Durable fixture-worker dispatch (P1.5-D1)
 
@@ -239,6 +239,42 @@ python agent_experiment.py --planner gemini
 ```
 
 See [the P0.3B record](docs/phase-0-p0.3b-gemini-planner.md) for provider bounds, costs, and limitations.
+
+### Opt-in live Gemini fixture smoke test (P1.6-D2)
+
+This is a separate, non-durable operator smoke test. It is disabled by default, does not use PostgreSQL worker jobs, and can only reach the fixed local Docker fixture. The key remains in the trusted parent process; it is not placed in Docker, IPC, logs, or evidence. Run it only after building the existing pinned sandbox and fixture images:
+
+```powershell
+$env:AEGISQA_ENABLE_LIVE_GEMINI_FIXTURE = "true"
+$env:AEGISQA_RUN_LIVE_GEMINI_FIXTURE_TESTS = "true"
+$env:GEMINI_API_KEY = "your-key"
+$env:AEGISQA_GEMINI_MODEL = "gemini-2.5-flash-lite"
+# Default: structured_json. Set only to use the explicit text-JSON compatibility mode.
+$env:AEGISQA_GEMINI_RESPONSE_MODE = "validated_text_json"
+$env:AEGISQA_SANDBOX_IMAGE_ID = docker image inspect --format '{{.Id}}' aegisqa-execution-sandbox:playwright
+$env:AEGISQA_FIXTURE_IMAGE_ID = docker image inspect --format '{{.Id}}' aegisqa-controlled-fixture:local
+python -m unittest tests.test_live_gemini_fixture.LiveGeminiFixtureSmokeTest -v
+```
+
+The default `structured_json` mode uses Gemini JSON MIME/schema configuration. `validated_text_json` is an explicit compatibility mode for providers that reject JSON MIME: it requests only one JSON action object and locally rejects prose, Markdown fences, duplicate keys, multiple objects, malformed or oversized output before the unchanged planning-contract validation. It is not a fallback and does not retry. The adapter permits at most three planning calls, 128 output tokens per call, 4,096 cumulative input tokens, 384 cumulative output tokens, and a 10-second per-call timeout (all bounded further by the 30-second fixture request deadline). A provider error or an independently failed assertion is not success.
+
+### Durable Gemini fixture mode (P1.6-D3)
+
+The worker has a separate default-disabled `controlled_fixture_durable_gemini` mode. It is server-bound from immutable target/definition state; clients, Docker children, and IPC packets cannot select a provider or supply credentials. It requires parent-only `GEMINI_API_KEY`, `validated_text_json`, fixture execution, and timeout/lease/deadline validation. Parent-built evidence stores only bounded provider provenance and safe failure metadata. This remains fixture-only; it is not a production Gemini deployment or public-target capability.
+
+If an explicitly approved operator must compare exactly one request shape without Docker or browser execution, run one selected parent-only variant. It prints only variant/success/status/code/structured-output validity and never prints the key, prompt, request, response, headers, or exception message:
+
+```powershell
+$env:AEGISQA_ENABLE_GEMINI_HTTP400_DIAGNOSTIC = "true"
+python -m backend.gemini_diagnostic --variant A # minimal text baseline
+python -m backend.gemini_diagnostic --variant B # JSON MIME only
+python -m backend.gemini_diagnostic --variant C # JSON MIME + minimal schema
+python -m backend.gemini_diagnostic --variant D # JSON MIME + action schema
+python -m backend.gemini_diagnostic --variant E # full AegisQA configuration
+python -m backend.gemini_diagnostic --variant F # exact validated-text request
+```
+
+Run one command per invocation; each permits one API request and no retry.
 
 ## Controlled F01–F06 evaluation
 

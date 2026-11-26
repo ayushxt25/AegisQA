@@ -6,6 +6,9 @@ __pycache__/
 # Generated experiment evidence
 artifacts/
 
+# Accidental Windows environment-variable expansion output
+/%SystemDrive%/
+
 # Tooling
 .pytest_cache/
 .coverage

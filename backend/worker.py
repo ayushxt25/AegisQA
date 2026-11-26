@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
+import os
 import secrets
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 from sqlalchemy import Integer, and_, bindparam, func, or_, select, text, update
 
@@ -15,6 +16,12 @@ from backend.database import DatabaseManager
 from backend.models import BrowserTargetVersion, ExecutionAttempt, ExecutionEvent, ExecutionEvidence, ExecutionJob, TestDefinitionVersion
 from backend.docker_sandbox import DockerContainmentError, DockerExecutionInterrupted, DockerSandbox, FixtureExecutionRequest
 from backend.agent_contracts import FIXTURE_URL, FixtureAgentRequest
+from backend.planning import FakePlanningProvider, PlanningBroker
+from backend.gemini_provider import (
+    GeminiPlanningProvider, GeminiPlanningSettings,
+    load_durable_gemini_worker_settings, validate_durable_gemini_deadline,
+)
+from backend.executions import DURABLE_GEMINI_FIXTURE_MODE
 from failure_intelligence.contracts import EvidenceIdFactory, EvidenceRecord, EvidenceSource
 
 
@@ -41,6 +48,8 @@ class ExecutionWorker:
         logger: Optional[logging.Logger] = None,
         fixture_sandbox: Optional[DockerSandbox] = None,
         fixture_image_id: Optional[str] = None,
+        planning_broker_factory: Optional[Callable[[FixtureAgentRequest], PlanningBroker]] = None,
+        durable_gemini_settings: Optional[GeminiPlanningSettings] = None,
     ) -> None:
         if not worker_id or len(worker_id) > 128:
             raise ValueError("worker ID is invalid")
@@ -52,6 +61,8 @@ class ExecutionWorker:
         self._logger = logger or logging.getLogger("aegisqa.worker")
         self._fixture_sandbox = fixture_sandbox
         self._fixture_image_id = fixture_image_id
+        self._planning_broker_factory = planning_broker_factory
+        self._durable_gemini_settings = durable_gemini_settings
         if (fixture_sandbox is None) != (fixture_image_id is None):
             raise ValueError("fixture runtime configuration is incomplete")
 
@@ -162,6 +173,12 @@ class ExecutionWorker:
         if mode == "controlled_fixture_agent":
             self._process_fixture_agent(claim)
             return
+        if mode == "controlled_fixture_brokered_agent":
+            self._process_fixture_brokered_agent(claim)
+            return
+        if mode == DURABLE_GEMINI_FIXTURE_MODE:
+            self._process_fixture_durable_gemini_agent(claim)
+            return
         request = self._fixture_request(claim) if mode == "controlled_fixture" else None
         if request is None:
             self.finalize_failed(claim, "unsupported_execution_contract")
@@ -234,8 +251,133 @@ class ExecutionWorker:
             self.finalize_succeeded(claim, self._agent_evidence(claim, request, result.payload))
         elif result.payload.get("completion") == "assertion_failed":
             self.finalize_failed(claim, "fixture_assertion_failed", self._agent_evidence(claim, request, result.payload))
+        elif result.payload.get("completion") == "budget_exhausted":
+            self.finalize_agent_budget_exhausted(claim, self._agent_evidence(claim, request, result.payload))
         else:
             self.finalize_failed(claim, "fixture_execution_failed", self._agent_evidence(claim, request, result.payload))
+
+    def _process_fixture_brokered_agent(self, claim: ClaimedAttempt) -> None:
+        """Run only the parent-derived fake-provider fixture path through C3 IPC."""
+        request = self._fixture_agent_request(claim, "controlled_fixture_brokered_agent")
+        if request is None:
+            self.finalize_failed(claim, "unsupported_execution_contract")
+            return
+        last_heartbeat = [0.0]
+        def lease_valid() -> bool:
+            now = time.monotonic()
+            if now - last_heartbeat[0] < min(1.0, self._lease_seconds / 3):
+                return True
+            last_heartbeat[0] = now
+            return self.heartbeat(claim)
+        try:
+            result = self._fixture_sandbox.run_brokered_agent_fixture(
+                self._fixture_image_id, request, 3, self._planning_broker(request),
+                lease_valid=lease_valid, cancellation_requested=lambda: self.cancel_requested(claim),
+            )
+        except DockerExecutionInterrupted as error:
+            if str(error) == "cancelled": self.finalize_cancelled(claim)
+            elif str(error) == "timed_out" or self.deadline_exceeded(claim): self.finalize_timed_out(claim)
+            return
+        except DockerContainmentError:
+            self.finalize_failed(claim, "fixture_infrastructure_failed")
+            return
+        if self.cancel_requested(claim):
+            self.finalize_cancelled(claim)
+        elif self.deadline_exceeded(claim):
+            self.finalize_timed_out(claim)
+        elif result.payload.get("completion") == "assertion_passed" and result.payload.get("assertion_verified") is True:
+            self.finalize_succeeded(claim, self._agent_evidence(claim, request, result.payload))
+        elif result.payload.get("completion") == "assertion_failed":
+            self.finalize_failed(claim, "fixture_assertion_failed", self._agent_evidence(claim, request, result.payload))
+        elif result.payload.get("completion") == "budget_exhausted":
+            self.finalize_agent_budget_exhausted(claim, self._agent_evidence(claim, request, result.payload))
+        elif result.payload.get("planning_failure_category") is not None:
+            self.finalize_failed(claim, "fixture_provider_failed", self._agent_evidence(claim, request, result.payload))
+        else:
+            self.finalize_failed(claim, "fixture_execution_failed", self._agent_evidence(claim, request, result.payload))
+
+    def _process_fixture_durable_gemini_agent(self, claim: ClaimedAttempt) -> None:
+        """Run only an immutable server-bound Gemini fixture job; no fallback exists."""
+        settings = self._durable_gemini_settings
+        request = self._fixture_agent_request(claim, DURABLE_GEMINI_FIXTURE_MODE)
+        if settings is None or request is None:
+            self.finalize_failed(claim, "unsupported_execution_contract")
+            return
+        try:
+            validate_durable_gemini_deadline(settings, request.deadline_ms)
+        except Exception:
+            self.finalize_failed(claim, "unsupported_execution_contract")
+            return
+        last_heartbeat = [0.0]
+
+        def lease_valid() -> bool:
+            now = time.monotonic()
+            if now - last_heartbeat[0] < min(1.0, self._lease_seconds / 3):
+                return True
+            last_heartbeat[0] = now
+            return self.heartbeat(claim)
+
+        def interrupted() -> bool:
+            return not lease_valid() or self.cancel_requested(claim) or self.deadline_exceeded(claim)
+
+        try:
+            broker = PlanningBroker(GeminiPlanningProvider.from_settings(settings, interrupted))
+            result = self._fixture_sandbox.run_brokered_agent_fixture(
+                self._fixture_image_id, request, 3, broker,
+                lease_valid=lease_valid, cancellation_requested=lambda: self.cancel_requested(claim),
+            )
+        except DockerExecutionInterrupted as error:
+            if str(error) == "cancelled": self.finalize_cancelled(claim)
+            elif str(error) == "timed_out" or self.deadline_exceeded(claim): self.finalize_timed_out(claim)
+            return
+        except DockerContainmentError:
+            self.finalize_failed(claim, "fixture_infrastructure_failed")
+            return
+        except Exception:
+            self.finalize_failed(
+                claim, "fixture_provider_failed",
+                self._provider_failure_evidence(claim, request, settings, "unavailable"),
+            )
+            return
+        self._finalize_brokered_agent_result(
+            claim, request, result.payload, self._durable_gemini_provenance(settings),
+        )
+
+    @staticmethod
+    def _durable_gemini_provenance(settings: GeminiPlanningSettings) -> dict:
+        return {
+            "provider_identifier": GeminiPlanningProvider.provider_identifier,
+            "model_identifier": settings.model,
+            "configuration_identifier": "v1_validated_text_json_no_retry",
+        }
+
+    def _provider_failure_evidence(
+        self, claim: ClaimedAttempt, request: FixtureAgentRequest,
+        settings: GeminiPlanningSettings, category: str,
+    ):
+        """Record only parent-known provider failure facts when no result exists."""
+        return self._agent_evidence(claim, request, {
+            "completion": "automation_failed", "assertion_verified": False,
+            "actions": [], "observation_summary": {},
+            "planning_failure_category": category,
+        }, self._durable_gemini_provenance(settings))
+
+    def _finalize_brokered_agent_result(self, claim: ClaimedAttempt, request: FixtureAgentRequest, payload: dict, provider_identity: Optional[dict] = None) -> None:
+        """Apply existing terminal precedence after fake or Gemini brokered work."""
+        if self.cancel_requested(claim):
+            self.finalize_cancelled(claim)
+        elif self.deadline_exceeded(claim):
+            self.finalize_timed_out(claim)
+        elif payload.get("completion") == "assertion_passed" and payload.get("assertion_verified") is True:
+            self.finalize_succeeded(claim, self._agent_evidence(claim, request, payload, provider_identity))
+        elif payload.get("completion") == "assertion_failed":
+            self.finalize_failed(claim, "fixture_assertion_failed", self._agent_evidence(claim, request, payload, provider_identity))
+        elif payload.get("completion") == "budget_exhausted":
+            self.finalize_agent_budget_exhausted(claim, self._agent_evidence(claim, request, payload, provider_identity))
+        elif payload.get("planning_failure_category") is not None:
+            self.finalize_failed(claim, "fixture_provider_failed", self._agent_evidence(claim, request, payload, provider_identity))
+        else:
+            self.finalize_failed(claim, "fixture_execution_failed", self._agent_evidence(claim, request, payload, provider_identity))
 
     def _fixture_mode(self, claim: ClaimedAttempt) -> Optional[str]:
         with self._database.session_scope() as session:
@@ -264,7 +406,7 @@ class ExecutionWorker:
             except (TypeError, ValueError):
                 return None
 
-    def _fixture_agent_request(self, claim: ClaimedAttempt) -> Optional[FixtureAgentRequest]:
+    def _fixture_agent_request(self, claim: ClaimedAttempt, expected_mode: str = "controlled_fixture_agent") -> Optional[FixtureAgentRequest]:
         """Derive a development-only fixed agent packet; never accept one from a client."""
         with self._database.session_scope() as session:
             job = session.scalar(select(ExecutionJob).where(ExecutionJob.id == claim.job_id, ExecutionJob.project_id == claim.project_id))
@@ -273,7 +415,7 @@ class ExecutionWorker:
             target = session.scalar(select(BrowserTargetVersion).where(BrowserTargetVersion.id == job.browser_target_version_id, BrowserTargetVersion.project_id == claim.project_id, BrowserTargetVersion.approval_state == "approved"))
             definition = session.scalar(select(TestDefinitionVersion).where(TestDefinitionVersion.id == job.test_definition_version_id, TestDefinitionVersion.project_id == claim.project_id))
             orchestration = job.request_snapshot.get("orchestration") if isinstance(job.request_snapshot, dict) else None
-            if target is None or definition is None or not isinstance(orchestration, dict) or orchestration.get("mode") != "controlled_fixture_agent":
+            if target is None or definition is None or not isinstance(orchestration, dict) or orchestration.get("mode") != expected_mode:
                 return None
             try:
                 # Fixture policy is a trusted development capability, separate from
@@ -288,6 +430,30 @@ class ExecutionWorker:
                 })
             except (TypeError, ValueError):
                 return None
+
+    def _planning_broker(self, request: FixtureAgentRequest) -> PlanningBroker:
+        if self._planning_broker_factory is not None:
+            broker = self._planning_broker_factory(request)
+            if not isinstance(broker, PlanningBroker):
+                raise ValueError("planning broker factory returned an invalid broker")
+            return broker
+        def proposal(planning_request):
+            if planning_request.step_index == 0:
+                kind, target = "navigate", FIXTURE_URL
+            elif planning_request.step_index == 1:
+                kind, target = "click", "#increment"
+            else:
+                kind, target = "finish", None
+            return {
+                "type": "planning_response", "schema_version": "1.0",
+                "planning_request_id": planning_request.planning_request_id,
+                "project_id": planning_request.project_id,
+                "execution_job_id": planning_request.execution_job_id,
+                "execution_attempt_id": planning_request.execution_attempt_id,
+                "step_index": planning_request.step_index,
+                "proposal": {"kind": kind, "target": target, "value": None},
+            }
+        return PlanningBroker(FakePlanningProvider([proposal] * request.action_budget))
 
     def _evidence(self, claim: ClaimedAttempt, payload: dict):
         """Parent constructs sanitized records; child timestamps/claims are untrusted."""
@@ -307,20 +473,58 @@ class ExecutionWorker:
             }),
         )
 
-    def _agent_evidence(self, claim: ClaimedAttempt, request: FixtureAgentRequest, payload: dict):
-        """Parent converts only already validated B1 summaries into Phase 0 evidence."""
+    def _agent_evidence(self, claim: ClaimedAttempt, request: FixtureAgentRequest, payload: dict, provider_identity: Optional[dict] = None):
+        """Persist only facts represented by the parent-validated B1 result."""
         factory = EvidenceIdFactory(run_id=str(claim.attempt_id))
         summary = payload.get("observation_summary", {})
-        records = [factory.create(EvidenceSource.OBSERVATION, "sandbox.playwright", {
-            "url": FIXTURE_URL, "permitted_elements": summary.get("permitted_element_count", 0),
-        })]
+        observation = {"permitted_elements": summary.get("permitted_element_count", 0)}
+        # The fixed URL is a parent fact only when the child result confirms its
+        # final observation remained at the authorized destination.
+        if summary.get("current_url_approved") is True:
+            observation["url"] = FIXTURE_URL
+        records = [factory.create(EvidenceSource.OBSERVATION, "sandbox.agent_runtime", observation)]
         for action in payload.get("actions", ()):  # B1 parent validation bounds this list.
-            records.append(factory.create(EvidenceSource.ACTION, "sandbox.playwright", {
+            records.append(factory.create(EvidenceSource.ACTION, "sandbox.agent_runtime", {
                 "action_kind": action.get("kind"), "outcome": action.get("outcome"), "duration_ms": payload.get("duration_ms", 0),
             }))
-        records.append(factory.create(EvidenceSource.EXECUTION_LOG, "assertion", {
-            "status": "assertion_passed" if payload.get("assertion_verified") else "assertion_failed",
-        }))
+        # False is assertion evidence only for the explicit independently
+        # evaluated assertion-failed completion. Automation/budget outcomes do
+        # not establish a contradictory application assertion.
+        if payload.get("completion") in ("assertion_passed", "assertion_failed"):
+            records.append(factory.create(EvidenceSource.EXECUTION_LOG, "assertion", {
+                "status": "assertion_passed" if payload.get("assertion_verified") else "assertion_failed",
+            }))
+        for provenance in self._planning_provenance(request, payload.get("planning_provenance", ())):
+            records.append(factory.create(EvidenceSource.EXECUTION_LOG, "parent.planning_broker", provenance))
+        failure = payload.get("planning_failure_category")
+        if failure is not None:
+            safe_failure = {"timeout": "timeout", "rate_limited": "rate_limited", "unavailable": "unavailable"}.get(failure, "provider_error")
+            facts = {"status": "provider_failure", "error": safe_failure}
+            if isinstance(provider_identity, dict) and frozenset(provider_identity) == {"provider_identifier", "model_identifier", "configuration_identifier"}:
+                facts.update(provider_identity)
+            metadata = payload.get("planning_failure_metadata")
+            if isinstance(metadata, dict) and isinstance(metadata.get("http_status"), int) and 100 <= metadata["http_status"] <= 599:
+                facts["http_status"] = metadata["http_status"]
+            records.append(factory.create(EvidenceSource.EXECUTION_LOG, "parent.planning_broker", facts))
+        return tuple(records)
+
+    def _planning_provenance(self, request: FixtureAgentRequest, values):
+        """Accept only the parent broker's bounded C2 provenance shape."""
+        if not isinstance(values, list) or len(values) > 3:
+            return ()
+        records = []
+        for item in values:
+            if not isinstance(item, dict) or frozenset(item) != {"provider_identifier", "model_identifier", "configuration_identifier", "planning_request_id", "execution_attempt_id", "step_index", "latency_ms", "input_tokens", "output_tokens"}:
+                return ()
+            if item.get("execution_attempt_id") != str(request.execution_attempt_id) or not isinstance(item.get("planning_request_id"), str) or len(item["planning_request_id"]) != 36:
+                return ()
+            if not all(isinstance(item.get(key), str) and len(item[key]) <= 64 for key in ("provider_identifier", "model_identifier", "configuration_identifier")):
+                return ()
+            if not isinstance(item.get("step_index"), int) or not 0 <= item["step_index"] < 3 or not isinstance(item.get("latency_ms"), int) or not 0 <= item["latency_ms"] <= 30000:
+                return ()
+            if any(value is not None and (not isinstance(value, int) or value < 0 or value > 4096) for value in (item.get("input_tokens"), item.get("output_tokens"))):
+                return ()
+            records.append({"provider_identifier": item["provider_identifier"], "model_identifier": item["model_identifier"], "configuration_identifier": item["configuration_identifier"], "planning_request_id": item["planning_request_id"], "planning_step": item["step_index"], "duration_ms": item["latency_ms"], "input_usage": item["input_tokens"], "output_usage": item["output_tokens"]})
         return tuple(records)
 
     def _classify_failed_attempt(self, claim: ClaimedAttempt) -> None:
@@ -367,9 +571,20 @@ class ExecutionWorker:
         return self._terminal(claim, "cancelled", "cancelled", "cancellation_requested", "execution_cancelled")
 
     def finalize_failed(self, claim: ClaimedAttempt, reason: str, evidence=()) -> bool:
-        if reason not in {"executor_unavailable", "unsupported_execution_contract", "fixture_infrastructure_failed", "fixture_assertion_failed", "fixture_execution_failed"}:
+        if reason not in {"executor_unavailable", "unsupported_execution_contract", "fixture_infrastructure_failed", "fixture_assertion_failed", "fixture_execution_failed", "fixture_provider_failed"}:
             raise ValueError("terminal reason is invalid")
-        finalized = self._terminal(claim, "failed", "failed", reason, "execution_failed", evidence)
+        category = "execution_provider_failed" if reason == "fixture_provider_failed" else "execution_failed"
+        finalized = self._terminal(claim, "failed", "failed", reason, category, evidence)
+        if finalized and evidence:
+            self._classify_failed_attempt(claim)
+        return finalized
+
+    def finalize_agent_budget_exhausted(self, claim: ClaimedAttempt, evidence=()) -> bool:
+        """A bounded agent stop, distinct from assertion and infrastructure failure."""
+        finalized = self._terminal(
+            claim, "failed", "failed", "agent_budget_exhausted",
+            "execution_budget_exhausted", evidence,
+        )
         if finalized and evidence:
             self._classify_failed_attempt(claim)
         return finalized
@@ -620,6 +835,16 @@ def main() -> None:
     settings = load_settings()
     if settings.database_url is None:
         raise SystemExit("AEGISQA_DATABASE_URL is required for the worker.")
+    # Validate the separate parent-only durable Gemini opt-in now.  D3.1 does
+    # not create or dispatch a Gemini provider; later dispatch must opt in
+    # explicitly and cannot silently replace the existing fake broker.
+    try:
+        durable_gemini_settings = load_durable_gemini_worker_settings(
+            os.environ, settings.execution_worker_lease_seconds,
+            settings.fixture_execution_enabled,
+        )
+    except Exception:
+        raise SystemExit("Durable Gemini fixture configuration is invalid.") from None
     fixture_sandbox = None
     if settings.fixture_execution_enabled:
         fixture_sandbox = DockerSandbox(settings.fixture_sandbox_image_id)
@@ -630,6 +855,7 @@ def main() -> None:
         configure_logging(settings, logger_name="aegisqa.worker." + uuid.uuid4().hex),
         fixture_sandbox=fixture_sandbox,
         fixture_image_id=settings.fixture_image_id,
+        durable_gemini_settings=durable_gemini_settings,
     )
     worker.run(settings.execution_worker_poll_seconds, settings.execution_worker_recovery_limit)
 

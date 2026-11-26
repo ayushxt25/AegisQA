@@ -2,7 +2,7 @@
 
 ## Purpose and scope
 
-This document designs the production-oriented backend required by the approved MVP and security threat model. It is documentation only. FastAPI, PostgreSQL, SQLAlchemy, and Alembic are proposed for Phase 1; none is currently implemented or installed.
+This document began as the production-oriented backend design. FastAPI, PostgreSQL, SQLAlchemy, Alembic, OIDC/RBAC, target/test-version persistence, durable jobs, worker leases, sanitized evidence, and deterministic classifications are now implemented in a controlled-fixture scope. It remains an architecture document, not a production-readiness claim.
 
 The design preserves Phase 0’s bounded browser runtime, deterministic assertion semantics, evidence contracts, and classifier. It does not turn the local experiment into a public execution service. The first hosted MVP remains limited to authenticated, project-scoped execution of anonymous organization-controlled dedicated test targets.
 
@@ -11,13 +11,17 @@ The design preserves Phase 0’s bounded browser runtime, deterministic assertio
 | Area | Status | Decision |
 | --- | --- | --- |
 | Local agent/runtime/evidence/classifier | Implemented Phase 0 prototype | Reuse behind durable interfaces; do not expose directly through an API. |
-| API service | Planned Phase 1 | One FastAPI application owns authentication context, authorization, validation, and durable orchestration. |
-| Persistence | Planned Phase 1 | PostgreSQL is the system of record for MVP entities, audit events, and sanitized evidence metadata. |
-| Queue | Planned Phase 1 | PostgreSQL is the initial durable job queue, claimed with row locks and leases. No Redis/Celery/Kafka. |
-| Browser worker | Planned Phase 1 | A separately deployed isolated worker polls PostgreSQL; it never serves API requests. |
-| Migrations | Planned Phase 1 | SQLAlchemy models and Alembic migrations; schema changes are versioned and reviewed. |
+| API service | Implemented, controlled scope | FastAPI owns OIDC/RBAC, project resources, target/test versions, and durable execution APIs. |
+| Persistence | Implemented, partial product schema | PostgreSQL stores current identity/project, target/test, job/attempt/event, evidence, and classification records. Audit/artifact/retention tables are not implemented. |
+| Queue | Implemented | PostgreSQL queue uses row locks, leases, fencing, cancellation, deadline sweep, and manual retry. No Redis/Celery/Kafka. |
+| Browser worker | Implemented, fixture-only | Separate worker polls PostgreSQL and dispatches only fixed Docker-contained fixture scenarios. |
+| Migrations | Implemented | Six reviewed Alembic revisions cover the implemented schema. |
 | Raw visual artifacts | Deferred | MVP retains sanitized evidence/report metadata only; screenshots/traces are disabled. |
-| LLM planning/investigation | Deferred by default | Existing Gemini prototype remains opt-in experimental code, not a Phase 1 product dependency. |
+| LLM planning/investigation | Partial, default-disabled | Parent-only Gemini fixture planning exists; it is not public-target capable or a product dependency. |
+
+### Implemented schema versus target design
+
+The implementation is the source of truth for current persistence: `users`, `projects`, `project_memberships`, `browser_targets`, `browser_target_versions`, `test_definitions`, `test_definition_versions`, `execution_jobs`, `execution_attempts`, `execution_events`, `execution_evidence`, and `execution_classifications` in `backend/models.py`. The schema has one attempt per job through `UNIQUE(execution_job_id)` and uses `retry_of_execution_job_id` for a linear retry chain. It **does not** have `latest_attempt_id`, a circular foreign key, policy snapshots on attempts, event sequence numbers, artifact metadata, audit logs, failure-event tables, or finding-reference tables. Those references below are target-state design, not implemented behavior.
 
 ## 1. Backend components and responsibilities
 
@@ -75,7 +79,7 @@ Implement these as narrowly granted stored procedures or repository-facing views
 - Keeps deterministic assertion evaluation authoritative.
 - Does not persist the Phase 0 in-memory `ExecutionState` as the product job state; the durable state machine below is distinct.
 
-## 2. PostgreSQL schema
+## 2. Target PostgreSQL schema (future extensions)
 
 All primary identifiers are application-generated UUIDs. Timestamps are UTC. Every project-owned table has a non-null `project_id`; immutable versions and attempts preserve the policy that actually ran.
 
@@ -102,7 +106,7 @@ All primary identifiers are application-generated UUIDs. Timestamps are UTC. Eve
 
 | Table | Core fields | Constraints and indexes |
 | --- | --- | --- |
-| `execution_jobs` | `id`, `project_id`, `test_definition_version_id`, `target_version_id`, `requested_by_user_id`, `retry_of_execution_job_id` nullable, `idempotency_key`, `request_fingerprint`, `status`, `cancel_requested_at`, `created_at`, `started_at`, `finished_at`, `latest_attempt_id` | Unique `(project_id, idempotency_key)`; unique nullable `retry_of_execution_job_id` makes retry lineage linear (one direct retry job per source); `request_fingerprint` detects same-key/different-request conflicts; indexes `(status, created_at)`, `(project_id, created_at DESC)`, `(project_id, test_definition_version_id)`. |
+| `execution_jobs` | Target extension: `started_at`, `finished_at`, `latest_attempt_id` | These fields are not in the current schema. Current jobs instead hold request snapshot, deadline, cancellation timestamp, retry parent, target/definition version bindings, and status. |
 | `execution_attempts` | `id`, `project_id`, `execution_job_id`, `attempt_number`, `status`, `lease_token`, `leased_by_worker_id`, `lease_expires_at`, `heartbeat_at`, `started_at`, `finished_at`, `timeout_at`, `terminal_reason`, `policy_snapshot_json`, `created_at` | **Unique `execution_job_id`** enforces exactly one attempt per MVP job; `CHECK (attempt_number = 1)` keeps the recorded number honest; unique non-null `lease_token`; index claim path `(status, created_at)` with partial predicate for `queued`; indexes `(lease_expires_at)` for active states and `(project_id, created_at DESC)`. |
 | `execution_events` | `id`, `project_id`, `execution_job_id`, `attempt_id`, `sequence`, `event_type`, `occurred_at`, `actor_type`, `actor_id`, `safe_payload_json` | Unique `(attempt_id, sequence)`; append-only; index `(attempt_id, sequence)` and `(project_id, occurred_at DESC)`. |
 
@@ -122,9 +126,9 @@ An execution job represents one user-visible execution request. An attempt repre
 
 Foreign keys are restrictive for execution history: user/project/test/target versions cannot be hard-deleted while referenced. Project deletion is a scheduled retention workflow, not a cascade. Every project-scoped principal table has `UNIQUE(project_id, id)` (and, where a child must share an attempt, `UNIQUE(project_id, id, attempt_id)`). Critical child relationships use composite foreign keys that include `project_id`: version-to-parent, job-to-version, attempt-to-job, event/evidence/failure-event/artifact-to-attempt, and finding/membership-reference-to-failure-event/evidence. This makes a cross-project ID pairing impossible at the database layer instead of relying solely on service validation. The repository layer still scopes every query by project, and any future PostgreSQL row-level security is defense in depth rather than a substitute for either control.
 
-### Safe migration of `latest_attempt_id`
+### Deferred migration: `latest_attempt_id`
 
-`execution_jobs.latest_attempt_id` and `execution_attempts.execution_job_id` form a deliberate circular relationship: the job must name its one attempt, while the attempt must belong to that job. The migration must not weaken the one-attempt invariant or leave a transient orphan visible to another transaction.
+`execution_jobs.latest_attempt_id` is not present in the implemented schema. The existing `UNIQUE(execution_job_id)` plus the composite attempt/job foreign key already enforce the current one-attempt-per-job invariant without a circular relationship. This deferred design applies only if a future product requirement needs direct latest-attempt navigation or multiple attempts per job.
 
 For a new installation, create `execution_jobs` and `execution_attempts` first, add `UNIQUE (execution_attempts.execution_job_id)` and `UNIQUE (project_id, execution_job_id, id)`, then add a **deferrable, initially deferred** composite foreign key from `(execution_jobs.project_id, execution_jobs.id, latest_attempt_id)` to `(execution_attempts.project_id, execution_attempts.execution_job_id, id)`. `latest_attempt_id` is non-null. The API generates the job and attempt UUIDs before writing, inserts the job with that future attempt ID, inserts the attempt in the same transaction, and commits; PostgreSQL validates the circular reference only at commit.
 
@@ -147,7 +151,7 @@ Required invariants:
 
 - All linked target/test/job/attempt/evidence/finding records share the same `project_id`, enforced for critical relationships by the composite foreign keys above rather than asserted only by application code.
 - `execution_jobs` reference immutable, approved target and test-definition versions; attempts store a redundant immutable policy snapshot for forensic stability.
-- `UNIQUE (execution_attempts.execution_job_id)` plus the non-null, deferred `latest_attempt_id` relationship enforce exactly one attempt per MVP job; a later multi-attempt-per-job design requires a new state-machine/lineage review and migration, and is not implied by recovery.
+- Current implementation: `UNIQUE (execution_attempts.execution_job_id)` enforces exactly one attempt per job. A later multi-attempt-per-job design requires a state-machine/lineage review and migration; it is not implied by recovery. The deferred `latest_attempt_id` design is not part of the current invariant.
 - A terminal attempt is immutable except retention/deletion metadata and append-only audit/event records.
 - `failure_event_evidence` and finding evidence references may point only to evidence from the same attempt/project.
 - API responses use pagination and stable order; project IDs are authorization scope, not opaque routing hints.
@@ -207,13 +211,13 @@ claimed | starting | running -> cancelling -> cancelled
 claimed | starting | running -> succeeded | failed | timed_out | finalization_failed | lost
 ```
 
-Terminal attempt states are `succeeded`, `failed`, `cancelled`, `timed_out`, `finalization_failed`, and `lost`. `finalization_failed` means the browser result could not be safely made authoritative because validation rejected evidence or the terminal persistence workflow could not complete. A worker may transition only its own non-expired lease token. `execution_jobs.latest_attempt_id` is set atomically when the job and its initial attempt are created, never changed after that in the MVP, and always references an attempt from the same project/job through composite foreign keys. The service derives a job terminal state only from that attempt in the same transaction that records a safe terminal event/finding.
+Terminal attempt states are `succeeded`, `failed`, `cancelled`, `timed_out`, `finalization_failed`, and `lost`. `finalization_failed` means the browser result could not be safely made authoritative because validation rejected evidence or the terminal persistence workflow could not complete. A worker may transition only its own non-expired lease token. Current implementation creates exactly one linked attempt in the same transaction as its job and derives terminal job state from that attempt; no `latest_attempt_id` is stored. A later multi-attempt design would need the deferred relationship described above or an alternative reviewed design.
 
 ## 7. Scheduling, claiming, leases, and heartbeats
 
 ### PostgreSQL queue algorithm
 
-1. API generates both UUIDs, then in one transaction inserts a queued `execution_job` whose non-null `latest_attempt_id` names its future attempt, inserts that queued attempt number one, and records an `execution_requested` event and audit entry. The deferred circular foreign key verifies the pair at commit.
+1. Current API generates job/attempt UUIDs, flushes the queued job before inserting its one queued attempt, and writes an execution event in the same transaction. It has no audit-log table or deferred circular foreign key. A future multi-attempt extension must explicitly revisit this creation protocol.
 2. A worker claims one eligible attempt using `SELECT ... FOR UPDATE SKIP LOCKED`, ordered by `created_at`, filtered on `status='queued'` and target approval.
 3. In that same transaction it sets `status='claimed'`, a cryptographically random `lease_token`, worker ID, `lease_expires_at`, and claim event.
 4. The worker transitions to `starting` then `running` using conditional updates requiring matching `attempt_id`, `lease_token`, active state, and unexpired lease.
@@ -323,7 +327,7 @@ The Phase 1 backend slice is acceptable when it demonstrates:
 
 1. Administrator/operator/reviewer APIs enforce project isolation, including negative cross-project reads and writes.
 2. Target/test versions are immutable, approved at dispatch, and bound into the attempt snapshot.
-3. Same idempotency key/same request produces one job; same key/different request returns conflict. `UNIQUE (execution_job_id)` and the deferred `latest_attempt_id` foreign key admit exactly one correctly linked attempt per job.
+3. Same idempotency key/same request produces one job; same key/different request returns conflict. `UNIQUE (execution_job_id)` and the composite attempt/job foreign key admit exactly one correctly linked attempt per job in the implemented schema.
 4. Multiple workers claim distinct PostgreSQL jobs, a stale lease cannot heartbeat or finalize an attempt, and a worker role cannot read or write an unclaimed or cross-project attempt.
 5. Cancellation, timeout, worker loss, recovery-required state, and manual retry produce the documented transitions: terminal jobs remain terminal, recovery cannot enqueue browser work, and retry lineage is a distinct operator-authorized linear job chain with no sibling retries.
 6. Evidence/finding persistence rejects unsafe, invalid, or cross-project data and preserves deterministic digest/evidence membership semantics; an invalid or unavailable terminal payload cannot produce an authoritative finding.
