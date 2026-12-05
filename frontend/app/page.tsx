@@ -1,0 +1,6 @@
+import Link from 'next/link';
+import { api } from '../lib/api';
+import { Badge, Empty, LoadError, PageHeader } from '../components/ui';
+export default async function Overview() {
+  try { const projects = await api.projects(); return <><PageHeader eyebrow="WORKSPACE" title="Your quality workspace" description="A clear view of your projects, test contracts, executions and findings." action={<Link className="button" href="/projects">All projects →</Link>}/><div className="section-header"><h2>Projects</h2><Link href="/projects">View all →</Link></div><div className="panel">{projects.items.length ? projects.items.slice(0, 5).map(project => <Link className="row row-link" href={`/projects/${project.id}`} key={project.id}><div><div className="row-title">{project.name}</div><div className="row-sub">{project.slug}</div></div><Badge value={project.status}/></Link>) : <Empty title="No projects yet" description="Projects you have access to will appear here."/>}</div><div className="notice"><strong>Controlled execution</strong>Runs are limited to approved local fixtures. Remote target execution is not enabled.</div></>; } catch(error) { return <><PageHeader eyebrow="WORKSPACE" title="Your quality workspace" description="Projects, test contracts and execution results in one place."/><LoadError error={error}/></>; }
+}

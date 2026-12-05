@@ -12,6 +12,7 @@ from typing import Any, Dict, Optional
 from urllib.request import Request, urlopen
 
 import jwt
+from jwt.exceptions import InvalidJTIError, InvalidSubjectError
 from fastapi import Depends, Request as FastAPIRequest
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
@@ -38,7 +39,13 @@ class AuthenticatedPrincipal:
 
 
 class AuthenticationError(Exception):
-    pass
+    def __init__(self, category: str = "authentication_failed") -> None:
+        self.category = category if category in {
+            "authentication_failed", "token_header", "jwks", "signature", "issuer",
+            "audience", "expiry", "required_claims", "token_invalid",
+            "immature_token", "invalid_issued_at", "invalid_subject", "invalid_jti",
+        } else "authentication_failed"
+        super().__init__()
 
 
 class DisabledAccountError(Exception):
@@ -65,12 +72,12 @@ class JwksCache:
                 self._refresh()
                 key = self._keys.get(kid)
             if key is None:
-                raise AuthenticationError()
+                raise AuthenticationError("jwks")
             return key
 
     def _refresh(self) -> None:
         if self._settings.oidc_jwks_url is None:
-            raise AuthenticationError()
+            raise AuthenticationError("jwks")
         try:
             request = Request(self._settings.oidc_jwks_url, headers={"Accept": "application/json"})
             with urlopen(request, timeout=self._settings.oidc_jwks_timeout_seconds) as response:
@@ -91,7 +98,7 @@ class JwksCache:
             if not parsed:
                 raise ValueError()
         except Exception:
-            raise AuthenticationError() from None
+            raise AuthenticationError("jwks") from None
         self._keys = parsed
         self._expires_at = time.monotonic() + self._settings.oidc_jwks_cache_seconds
 
@@ -103,14 +110,14 @@ class OidcAuthenticator:
 
     def authenticate(self, token: str) -> AuthenticatedPrincipal:
         if not self._settings.oidc_configured or len(token) > 16384:
-            raise AuthenticationError()
+            raise AuthenticationError("token_invalid")
         try:
             header = jwt.get_unverified_header(token)
             if header.get("alg") != "RS256":
-                raise AuthenticationError()
+                raise AuthenticationError("token_header")
             kid = header.get("kid")
             if not isinstance(kid, str) or not kid or len(kid) > 255:
-                raise AuthenticationError()
+                raise AuthenticationError("token_header")
             claims = jwt.decode(
                 token,
                 self._jwks.key_for(kid),
@@ -119,8 +126,28 @@ class OidcAuthenticator:
                 issuer=self._settings.oidc_issuer,
                 options={"require": ["exp", "iss", "aud", "sub"]},
             )
-        except (AuthenticationError, jwt.PyJWTError, ValueError, TypeError):
-            raise AuthenticationError() from None
+        except AuthenticationError:
+            raise
+        except jwt.ExpiredSignatureError:
+            raise AuthenticationError("expiry") from None
+        except jwt.ImmatureSignatureError:
+            raise AuthenticationError("immature_token") from None
+        except jwt.InvalidIssuedAtError:
+            raise AuthenticationError("invalid_issued_at") from None
+        except InvalidSubjectError:
+            raise AuthenticationError("invalid_subject") from None
+        except InvalidJTIError:
+            raise AuthenticationError("invalid_jti") from None
+        except jwt.InvalidIssuerError:
+            raise AuthenticationError("issuer") from None
+        except jwt.InvalidAudienceError:
+            raise AuthenticationError("audience") from None
+        except jwt.InvalidSignatureError:
+            raise AuthenticationError("signature") from None
+        except jwt.MissingRequiredClaimError:
+            raise AuthenticationError("required_claims") from None
+        except (jwt.PyJWTError, ValueError, TypeError):
+            raise AuthenticationError("token_invalid") from None
         return _principal_from_claims(claims, self._settings.oidc_issuer)
 
 
@@ -128,9 +155,9 @@ def _principal_from_claims(claims: Dict[str, Any], issuer: Optional[str]) -> Aut
     subject = claims.get("sub")
     email = claims.get("email")
     if not isinstance(issuer, str) or not isinstance(subject, str) or not subject or len(subject) > 255:
-        raise AuthenticationError()
+        raise AuthenticationError("required_claims")
     if claims.get("email_verified") is not True or not isinstance(email, str) or not email.strip() or len(email.strip()) > 320:
-        raise AuthenticationError()
+        raise AuthenticationError("required_claims")
     display_name = claims.get("name")
     if not isinstance(display_name, str) or not display_name.strip():
         display_name = email
@@ -183,5 +210,9 @@ def get_current_user(
         raise SafeApiError(403, "account_disabled", "Account is not active.") from None
     except AuthenticationUnavailableError:
         raise SafeApiError(503, "authentication_unavailable", "Authentication is temporarily unavailable.") from None
-    except AuthenticationError:
+    except AuthenticationError as error:
+        request.app.state.logger.warning(
+            "oidc_authentication_failed",
+            extra={"event": "oidc_authentication_failed", "error_type": error.category},
+        )
         raise SafeApiError(401, "authentication_invalid", "Authentication could not be verified.") from None

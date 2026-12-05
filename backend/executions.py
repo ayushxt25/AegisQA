@@ -3,8 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from datetime import datetime
 from typing import Optional
-from sqlalchemy import Integer, bindparam, func, select, text
+from sqlalchemy import Integer, and_, bindparam, func, select, text
 from sqlalchemy.exc import IntegrityError
 from backend.database import DatabaseManager
 from backend.errors import SafeApiError
@@ -18,6 +19,8 @@ _IDEMPOTENCY_CONSTRAINT = "uq_execution_jobs_project_idempotency"
 _RETRY_PARENT_CONSTRAINT = "uq_execution_jobs_retry_parent"
 DURABLE_GEMINI_FIXTURE_MODE = "controlled_fixture_durable_gemini"
 _PROVIDER_SELECTION_FIELDS = frozenset(("provider", "model", "response_mode", "api_key", "planning_budget"))
+_EXECUTION_STATUSES = frozenset(("queued", "claimed", "running", "succeeded", "failed", "cancelled", "timed_out", "recovery_required"))
+_FINDING_CATEGORIES = frozenset(("application_defect", "automation_failure", "infrastructure_failure", "flaky_or_intermittent", "insufficient_evidence"))
 
 class ExecutionService:
     def __init__(self, database: DatabaseManager) -> None:
@@ -64,7 +67,29 @@ class ExecutionService:
             if after:
                 query = query.where(ExecutionJob.id > after)
             rows = list(session.scalars(query))
-            return rows[:limit], (str(rows[limit].id) if len(rows) > limit else None)
+            return rows[:limit], (str(rows[limit - 1].id) if len(rows) > limit else None)
+
+    def history(self, actor: User, project_id: str, after: Optional[str], limit: int, status: Optional[str] = None, retry_of_job_id: Optional[str] = None):
+        """Return a bounded, project-scoped execution/attempt history page."""
+        if status is not None and status not in _EXECUTION_STATUSES:
+            raise SafeApiError(422, "validation_error", "Request validation failed.")
+        with self._database.session_scope() as session:
+            self._role(session, actor, project_id, require_operator=False)
+            query = select(ExecutionJob, ExecutionAttempt).outerjoin(
+                ExecutionAttempt,
+                and_(
+                    ExecutionAttempt.project_id == ExecutionJob.project_id,
+                    ExecutionAttempt.execution_job_id == ExecutionJob.id,
+                ),
+            ).where(ExecutionJob.project_id == project_id)
+            if after:
+                query = query.where(ExecutionJob.id > after)
+            if status:
+                query = query.where(ExecutionJob.status == status)
+            if retry_of_job_id:
+                query = query.where(ExecutionJob.retry_of_execution_job_id == retry_of_job_id)
+            rows = list(session.execute(query.order_by(ExecutionJob.id).limit(limit + 1)))
+            return rows[:limit], (str(rows[limit - 1][0].id) if len(rows) > limit else None)
 
     def detail(self, actor: User, project_id: str, job_id: str):
         with self._database.session_scope() as session:
@@ -75,7 +100,33 @@ class ExecutionService:
             events = list(session.scalars(select(ExecutionEvent).where(ExecutionEvent.project_id == project_id, ExecutionEvent.execution_job_id == job.id).order_by(ExecutionEvent.created_at, ExecutionEvent.id)))
             return job, attempt, events
 
-    def evidence(self, actor: User, project_id: str, job_id: str):
+    def retry_lineage(self, actor: User, project_id: str, job_id: str):
+        with self._database.session_scope() as session:
+            self._role(session, actor, project_id, require_operator=False)
+            job = session.scalar(select(ExecutionJob).where(
+                ExecutionJob.project_id == project_id, ExecutionJob.id == job_id,
+            ))
+            if job is None:
+                raise SafeApiError(404, "not_found", "Resource not found.")
+            children = list(session.scalars(select(ExecutionJob.id).where(
+                ExecutionJob.project_id == project_id,
+                ExecutionJob.retry_of_execution_job_id == job.id,
+            ).order_by(ExecutionJob.id)))
+            return job.retry_of_execution_job_id, children
+
+    def attempt_detail(self, actor: User, project_id: str, job_id: str, attempt_id: str):
+        with self._database.session_scope() as session:
+            self._role(session, actor, project_id, require_operator=False)
+            attempt = session.scalar(select(ExecutionAttempt).where(
+                ExecutionAttempt.project_id == project_id,
+                ExecutionAttempt.execution_job_id == job_id,
+                ExecutionAttempt.id == attempt_id,
+            ))
+            if attempt is None:
+                raise SafeApiError(404, "not_found", "Resource not found.")
+            return attempt
+
+    def evidence(self, actor: User, project_id: str, job_id: str, limit: int = 50):
         with self._database.session_scope() as session:
             self._role(session, actor, project_id, require_operator=False)
             job = session.scalar(select(ExecutionJob.id).where(
@@ -87,9 +138,29 @@ class ExecutionService:
                 select(ExecutionEvidence).where(
                     ExecutionEvidence.project_id == project_id,
                     ExecutionEvidence.execution_job_id == job_id,
-                ).order_by(ExecutionEvidence.captured_at, ExecutionEvidence.id)
+                ).order_by(ExecutionEvidence.captured_at, ExecutionEvidence.id).limit(limit)
             ).scalars().all()
             return rows
+
+    def attempt_evidence(self, actor: User, project_id: str, job_id: str, attempt_id: str, after: Optional[str], limit: int):
+        with self._database.session_scope() as session:
+            self._role(session, actor, project_id, require_operator=False)
+            attempt = session.scalar(select(ExecutionAttempt.id).where(
+                ExecutionAttempt.project_id == project_id,
+                ExecutionAttempt.execution_job_id == job_id,
+                ExecutionAttempt.id == attempt_id,
+            ))
+            if attempt is None:
+                raise SafeApiError(404, "not_found", "Resource not found.")
+            query = select(ExecutionEvidence).where(
+                ExecutionEvidence.project_id == project_id,
+                ExecutionEvidence.execution_job_id == job_id,
+                ExecutionEvidence.execution_attempt_id == attempt_id,
+            )
+            if after:
+                query = query.where(ExecutionEvidence.id > after)
+            rows = list(session.scalars(query.order_by(ExecutionEvidence.id).limit(limit + 1)))
+            return rows[:limit], (str(rows[limit - 1].id) if len(rows) > limit else None)
 
     def classification(self, actor: User, project_id: str, job_id: str):
         with self._database.session_scope() as session:
@@ -103,6 +174,54 @@ class ExecutionService:
                 ExecutionClassification.project_id == project_id,
                 ExecutionClassification.execution_job_id == job_id,
             ))
+
+    def attempt_classification(self, actor: User, project_id: str, job_id: str, attempt_id: str):
+        with self._database.session_scope() as session:
+            self._role(session, actor, project_id, require_operator=False)
+            attempt = session.scalar(select(ExecutionAttempt.id).where(
+                ExecutionAttempt.project_id == project_id,
+                ExecutionAttempt.execution_job_id == job_id,
+                ExecutionAttempt.id == attempt_id,
+            ))
+            if attempt is None:
+                raise SafeApiError(404, "not_found", "Resource not found.")
+            return session.scalar(select(ExecutionClassification).where(
+                ExecutionClassification.project_id == project_id,
+                ExecutionClassification.execution_job_id == job_id,
+                ExecutionClassification.execution_attempt_id == attempt_id,
+            ))
+
+    def findings(self, actor: User, project_id: str, after: Optional[str], limit: int, category: Optional[str] = None, execution_status: Optional[str] = None, created_from: Optional[datetime] = None, created_to: Optional[datetime] = None):
+        """Return bounded, advisory classifications joined to their exact attempt."""
+        if category is not None and category not in _FINDING_CATEGORIES:
+            raise SafeApiError(422, "validation_error", "Request validation failed.")
+        if execution_status is not None and execution_status not in _EXECUTION_STATUSES:
+            raise SafeApiError(422, "validation_error", "Request validation failed.")
+        if any(value is not None and (value.tzinfo is None or value.utcoffset() is None) for value in (created_from, created_to)):
+            raise SafeApiError(422, "validation_error", "Request validation failed.")
+        if created_from is not None and created_to is not None and created_from > created_to:
+            raise SafeApiError(422, "validation_error", "Request validation failed.")
+        with self._database.session_scope() as session:
+            self._role(session, actor, project_id, require_operator=False)
+            query = select(ExecutionClassification, ExecutionJob, ExecutionAttempt).join(
+                ExecutionJob,
+                and_(ExecutionJob.id == ExecutionClassification.execution_job_id, ExecutionJob.project_id == ExecutionClassification.project_id),
+            ).join(
+                ExecutionAttempt,
+                and_(ExecutionAttempt.id == ExecutionClassification.execution_attempt_id, ExecutionAttempt.execution_job_id == ExecutionClassification.execution_job_id, ExecutionAttempt.project_id == ExecutionClassification.project_id),
+            ).where(ExecutionClassification.project_id == project_id)
+            if after:
+                query = query.where(ExecutionClassification.id > after)
+            if category:
+                query = query.where(ExecutionClassification.category == category)
+            if execution_status:
+                query = query.where(ExecutionJob.status == execution_status)
+            if created_from:
+                query = query.where(ExecutionClassification.created_at >= created_from)
+            if created_to:
+                query = query.where(ExecutionClassification.created_at <= created_to)
+            rows = list(session.execute(query.order_by(ExecutionClassification.id).limit(limit + 1)))
+            return rows[:limit], (str(rows[limit - 1][0].id) if len(rows) > limit else None)
 
     def cancel(self, actor: User, project_id: str, job_id: str):
         with self._database.session_scope() as session:

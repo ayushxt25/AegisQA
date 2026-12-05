@@ -27,7 +27,7 @@ class ProjectService:
         with self._database.session_scope() as session:
             query = select(Project).join(ProjectMembership, ProjectMembership.project_id == Project.id).where(ProjectMembership.user_id == actor.id, ProjectMembership.revoked_at.is_(None)).order_by(Project.id).limit(limit + 1)
             if after is not None: query = query.where(Project.id > after)
-            rows = list(session.scalars(query)); return rows[:limit], (str(rows[limit].id) if len(rows) > limit else None)
+            rows = list(session.scalars(query)); return rows[:limit], (str(rows[limit - 1].id) if len(rows) > limit else None)
 
     def get_project(self, actor: User, project_id: str, administrator: bool = False) -> Project:
         with self._database.session_scope() as session:

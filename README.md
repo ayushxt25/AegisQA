@@ -15,7 +15,7 @@ AegisQA contains Phase 0 feasibility experiments and an in-progress Phase 1 cont
 
 `backend/` now implements FastAPI health endpoints, OIDC bearer verification, project RBAC, approved target and immutable test-definition versions, PostgreSQL/Alembic persistence, execution submission/history/cancel/manual-retry APIs, a lease-fenced PostgreSQL worker, attempt-scoped sanitized evidence, and deterministic classification recovery. It also supports Docker-contained Chromium and bounded fake-provider fixture modes. A separate default-disabled durable Gemini fixture mode exists, but remains controlled-fixture-only.
 
-Not implemented: a frontend, artifact store/retention worker, audit-log or rate-limit system, production secret management, secure remote HTTPS target egress, cloud deployment, credentialed testing, or public browser automation. Gemini is optional and never an authority for assertions or terminal status.
+The `frontend/` directory contains a read-only dashboard and OIDC session integration. Not implemented: an artifact store/retention worker, audit-log or rate-limit system, production secret management, secure remote HTTPS target egress, cloud deployment, credentialed testing, or public browser automation. Gemini is optional and never an authority for assertions or terminal status.
 
 Read the design records before treating these experiments as a product architecture:
 
@@ -89,7 +89,13 @@ $env:AEGISQA_OIDC_JWKS_TIMEOUT_SECONDS = "3"
 $env:AEGISQA_OIDC_JWKS_CACHE_SECONDS = "300"
 ```
 
-Health endpoints remain unauthenticated. P1.3-A adds no project, membership, execution, password, refresh-token, or frontend authentication API.
+Health endpoints remain unauthenticated. P1.3-A initially provided identity verification only; later stages added project, execution and frontend session workflows. The application does not provide password or refresh-token APIs.
+
+## Frontend authentication (Stage 3.2)
+
+Local verification reported successful Keycloak login, FastAPI `/v1/me` and `/v1/projects`, PostgreSQL user provisioning, signed-out and authenticated screens, application logout, and repeat login. See [frontend setup](frontend/README.md) and [local Keycloak setup](dev/auth/README.md). This is local functional verification, not production readiness.
+
+The earlier intermittent `token_invalid` cause remains unconfirmed. A previously rendered workspace layout may remain visible until refresh after session expiry; API access remains server-authorized. Application logout deletes the local session but does not terminate Keycloak SSO. Remote-target execution remains disabled.
 
 ## Project APIs (P1.3-B)
 
@@ -104,10 +110,21 @@ P1.4-B adds authenticated project-scoped submission, status/history, cancellatio
 - `POST /v1/projects/{project_id}/executions`
 - `GET /v1/projects/{project_id}/executions`
 - `GET /v1/projects/{project_id}/executions/{job_id}`
+- `GET /v1/projects/{project_id}/executions/{job_id}/attempts/{attempt_id}`
+- `GET /v1/projects/{project_id}/executions/{job_id}/attempts/{attempt_id}/evidence`
+- `GET /v1/projects/{project_id}/executions/{job_id}/attempts/{attempt_id}/classification`
 - `POST /v1/projects/{project_id}/executions/{job_id}/cancel`
 - `POST /v1/projects/{project_id}/executions/{job_id}/retry`
 
 Administrators and operators may submit, cancel, and retry; reviewers may read project-scoped history. Submission and retry atomically write a queued job, its one queued attempt, and safe lifecycle events. A repeated key with the same request returns the original job; a conflicting request returns `409`. Cancellation is idempotent. This milestone still does not execute jobs: a separate worker milestone is required.
+
+Execution history accepts bounded `status` and `retry_of_job_id` filters and uses a stable opaque cursor. Attempt detail excludes lease/worker secrets. Evidence is attempt-scoped, cursor-paginated, and contains only persisted sanitized facts; classification retrieval is advisory and attempt-scoped. Nonmembers and cross-project resources receive safe `404` responses.
+
+## Definition history and findings (Stage 2.2)
+
+Dashboard clients can discover targets with `GET /v1/projects/{project_id}/targets`. Each item includes its latest version and approval state; active project membership is required. Lists use opaque cursors and bounded limits. Follow `next_cursor` until it is null. Execution detail includes the job's single attempt and retry lineage; attempt evidence and classifications are available through the existing attempt routes. These APIs do not enable execution against public targets: worker execution remains restricted to controlled fixtures.
+
+Active project members may list/read immutable test definitions and their version history at `/v1/projects/{project_id}/test-definitions`. Project findings are available at `GET /v1/projects/{project_id}/findings`, with bounded cursor pagination and optional `classification`, `execution_status`, `created_from`, and `created_to` filters. Each finding links only to its project-scoped execution, attempt, and persisted evidence references; it exposes no request snapshot, lease, raw provider packet, or artifact.
 
 ## Durable worker (P1.4-C)
 

@@ -1,0 +1,13 @@
+export type Page<T> = { items: T[]; next_cursor: string | null };
+export type Project = { id: string; name: string; slug: string; status: string };
+export type CurrentUser = { id: string; email: string; display_name: string; status: string };
+export type TargetVersion = { id: string; version: number; origin: string; path_prefixes: string[]; approval_state: string };
+export type Target = { id: string; name: string; status: string; created_at: string; latest_version: TargetVersion | null };
+export type DefinitionVersion = { id: string; definition_id: string; version: number; objective: string; action_policy: Record<string, unknown>; assertion_contract: Record<string, unknown> };
+export type Definition = { id: string; name: string; status: string; created_at: string; latest_version: DefinitionVersion | null };
+export type Attempt = { id: string; status: string; attempt_number: number; started_at: string | null; finished_at: string | null; terminal_outcome: string | null };
+export type Execution = { id: string; status: string; created_at: string; deadline_at: string; cancel_requested_at: string | null; attempt: Attempt | null; retry_of_execution_job_id: string | null };
+export type EvidenceReference = { evidence_id: string; content_digest: string };
+export type Classification = { classifier_version: string; category: string; confidence: string; applied_rule_id: string; evidence_references: EvidenceReference[]; missing_evidence: string[]; created_at: string };
+export type Finding = { finding: Classification; execution_job_id: string; execution_status: string; execution_attempt_id: string; attempt_status: string; evidence_references: EvidenceReference[] };
+export type Evidence = { evidence_id: string; source: string; producing_component: string; captured_at: string; content_digest: string; observed_facts: Record<string, unknown> };

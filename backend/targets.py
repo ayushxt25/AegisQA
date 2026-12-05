@@ -4,6 +4,7 @@ from __future__ import annotations
 import ipaddress
 import uuid
 from datetime import datetime, timezone
+from typing import Optional
 from urllib.parse import urlsplit, urlunsplit
 
 from sqlalchemy import func, select
@@ -33,6 +34,22 @@ class TargetContractService:
 
     def approve_target(self, actor: User, project_id: str, version_id: str):
         return self._set_target_state(actor, project_id, version_id, "approved")
+
+    def list_targets(self, actor: User, project_id: str, after: Optional[str], limit: int):
+        with self._database.session_scope() as session:
+            self._member(session, actor, project_id)
+            query = select(BrowserTarget).where(BrowserTarget.project_id == project_id)
+            if after:
+                query = query.where(BrowserTarget.id > after)
+            targets = list(session.scalars(query.order_by(BrowserTarget.id).limit(limit + 1)))
+            rows = []
+            for target in targets[:limit]:
+                version = session.scalar(select(BrowserTargetVersion).where(
+                    BrowserTargetVersion.project_id == project_id,
+                    BrowserTargetVersion.browser_target_id == target.id,
+                ).order_by(BrowserTargetVersion.version.desc()))
+                rows.append((target, version))
+            return rows, (str(targets[limit - 1].id) if len(targets) > limit else None)
 
     def revoke_target(self, actor: User, project_id: str, version_id: str):
         return self._set_target_state(actor, project_id, version_id, "revoked")
@@ -73,6 +90,46 @@ class TargetContractService:
             item = TestDefinitionVersion(id=uuid.uuid4(), project_id=project_id, test_definition_id=definition.id, version=version, objective=objective, action_policy=policy, assertion_contract=assertion, created_by_user_id=actor.id)
             session.add(item); session.flush(); return item
 
+    def list_definitions(self, actor: User, project_id: str, after: Optional[str], limit: int):
+        with self._database.session_scope() as session:
+            self._member(session, actor, project_id)
+            query = select(TestDefinition).where(TestDefinition.project_id == project_id)
+            if after:
+                query = query.where(TestDefinition.id > after)
+            rows = list(session.scalars(query.order_by(TestDefinition.id).limit(limit + 1)))
+            return rows[:limit], (str(rows[limit - 1].id) if len(rows) > limit else None)
+
+    def definition(self, actor: User, project_id: str, definition_id: str):
+        with self._database.session_scope() as session:
+            self._member(session, actor, project_id)
+            definition = session.scalar(select(TestDefinition).where(
+                TestDefinition.project_id == project_id, TestDefinition.id == definition_id,
+            ))
+            if definition is None:
+                raise SafeApiError(404, "not_found", "Resource not found.")
+            latest = session.scalar(select(TestDefinitionVersion).where(
+                TestDefinitionVersion.project_id == project_id,
+                TestDefinitionVersion.test_definition_id == definition.id,
+            ).order_by(TestDefinitionVersion.version.desc()))
+            return definition, latest
+
+    def definition_versions(self, actor: User, project_id: str, definition_id: str, after_version: Optional[int], limit: int):
+        with self._database.session_scope() as session:
+            self._member(session, actor, project_id)
+            definition = session.scalar(select(TestDefinition.id).where(
+                TestDefinition.project_id == project_id, TestDefinition.id == definition_id,
+            ))
+            if definition is None:
+                raise SafeApiError(404, "not_found", "Resource not found.")
+            query = select(TestDefinitionVersion).where(
+                TestDefinitionVersion.project_id == project_id,
+                TestDefinitionVersion.test_definition_id == definition_id,
+            )
+            if after_version is not None:
+                query = query.where(TestDefinitionVersion.version > after_version)
+            rows = list(session.scalars(query.order_by(TestDefinitionVersion.version).limit(limit + 1)))
+            return rows[:limit], (rows[limit - 1].version if len(rows) > limit else None)
+
     def binding(self, session, project_id: str, target_version_id: str, definition_version_id: str):
         target = session.scalar(select(BrowserTargetVersion).where(BrowserTargetVersion.project_id == project_id, BrowserTargetVersion.id == target_version_id, BrowserTargetVersion.approval_state == "approved"))
         definition = session.scalar(select(TestDefinitionVersion).where(TestDefinitionVersion.project_id == project_id, TestDefinitionVersion.id == definition_version_id))
@@ -87,6 +144,10 @@ class TargetContractService:
         membership = session.scalar(select(ProjectMembership).where(ProjectMembership.project_id == project_id, ProjectMembership.user_id == actor.id, ProjectMembership.revoked_at.is_(None)))
         if membership is None: raise SafeApiError(404, "not_found", "Resource not found.")
         if membership.role != MembershipRole.ADMINISTRATOR.value: raise SafeApiError(403, "forbidden", "Permission denied.")
+
+    def _member(self, session, actor, project_id):
+        membership = session.scalar(select(ProjectMembership).where(ProjectMembership.project_id == project_id, ProjectMembership.user_id == actor.id, ProjectMembership.revoked_at.is_(None)))
+        if membership is None: raise SafeApiError(404, "not_found", "Resource not found.")
 
     def _operator(self, session, actor, project_id):
         membership = session.scalar(select(ProjectMembership).where(ProjectMembership.project_id == project_id, ProjectMembership.user_id == actor.id, ProjectMembership.revoked_at.is_(None)))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import io
 import time
 import unittest
 import uuid
@@ -145,6 +146,69 @@ class OidcAuthenticationTest(unittest.TestCase):
         with patch("backend.auth.urlopen", side_effect=TimeoutError()):
             with self.assertRaises(AuthenticationError):
                 OidcAuthenticator(self.settings).authenticate(self._token())
+
+    def test_diagnostics_report_fixed_categories_without_sensitive_values(self) -> None:
+        other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        claims = {"iss": self.settings.oidc_issuer, "aud": self.settings.oidc_audience,
+                  "sub": "private-subject", "email": "private@example.test", "email_verified": True,
+                  "exp": datetime.now(timezone.utc) + timedelta(minutes=5)}
+        cases = [
+            (self._token(iss="http://wrong.test"), "issuer"),
+            (self._token(aud="private-audience"), "audience"),
+            (self._token(exp=datetime.now(timezone.utc) - timedelta(seconds=1)), "expiry"),
+            (self._token(email_verified=False), "required_claims"),
+            (self._token(aud=None), "required_claims"),
+            (jwt.encode(claims, other_key, algorithm="RS256", headers={"kid": "test-key"}), "signature"),
+            (jwt.encode(claims, self.private_key, algorithm="RS256", headers={"kid": "unknown"}), "jwks"),
+        ]
+        for token, expected in cases:
+            with self.subTest(category=expected):
+                output = io.StringIO()
+                app = create_app(settings=self.settings, log_stream=output)
+                with patch("backend.auth.urlopen", return_value=_Response(self.jwks)):
+                    with TestClient(app) as client:
+                        response = client.get("/v1/me", headers={"Authorization": "Bearer " + token})
+                self.assertEqual(401, response.status_code)
+                self.assertEqual("authentication_invalid", response.json()["error"]["code"])
+                entries = [json.loads(line) for line in output.getvalue().splitlines()]
+                events = [entry for entry in entries if entry.get("event") == "oidc_authentication_failed"]
+                self.assertEqual([expected], [entry["error_type"] for entry in events])
+                for secret in (token, "private-subject", "private@example.test", "private-audience", "http://wrong.test"):
+                    self.assertNotIn(secret, output.getvalue())
+
+        output = io.StringIO()
+        app = create_app(settings=self.settings, log_stream=output)
+        with patch("backend.auth.urlopen", side_effect=TimeoutError("sensitive-url")):
+            with TestClient(app) as client:
+                response = client.get("/v1/me", headers={"Authorization": "Bearer " + self._token()})
+        self.assertEqual(401, response.status_code)
+        self.assertIn('"error_type":"jwks"', output.getvalue())
+        self.assertNotIn("sensitive-url", output.getvalue())
+
+    def test_temporal_and_claim_diagnostics_preserve_rejection(self) -> None:
+        future = datetime.now(timezone.utc) + timedelta(minutes=2)
+        cases = (
+            ({"iat": future}, "immature_token"),
+            ({"nbf": future}, "immature_token"),
+            ({"iat": "private-invalid-iat"}, "invalid_issued_at"),
+            ({"sub": 12345}, "invalid_subject"),
+            ({"jti": 12345}, "invalid_jti"),
+            ({"exp": "private-invalid-exp"}, "token_invalid"),
+        )
+        for claims, expected in cases:
+            with self.subTest(category=expected, claim=next(iter(claims))):
+                token = self._token(**claims)
+                output = io.StringIO()
+                app = create_app(settings=self.settings, log_stream=output)
+                with patch("backend.auth.urlopen", return_value=_Response(self.jwks)):
+                    with TestClient(app) as client:
+                        response = client.get("/v1/me", headers={"Authorization": "Bearer " + token})
+                self.assertEqual((401, "authentication_invalid"), (response.status_code, response.json()["error"]["code"]))
+                entries = [json.loads(line) for line in output.getvalue().splitlines()]
+                events = [entry for entry in entries if entry.get("event") == "oidc_authentication_failed"]
+                self.assertEqual([expected], [entry["error_type"] for entry in events])
+                for sensitive in (token, "private-invalid-iat", "private-invalid-exp", "12345", "subject-1", "user@example.test"):
+                    self.assertNotIn(sensitive, output.getvalue())
 
     def test_jwks_is_cached(self) -> None:
         opener = Mock(return_value=_Response(self.jwks))

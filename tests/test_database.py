@@ -809,6 +809,75 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
         self.assertFalse(self.worker.finalize_succeeded(claim, evidence))
         self.assertEqual(first, self._evidence_count(job.id))
 
+    def test_execution_read_history_evidence_classification_and_lineage_are_project_scoped(self):
+        administrator, project, job, claim, evidence = self._running_claim_with_evidence()
+        self.assertTrue(self.worker.finalize_failed(claim, "fixture_assertion_failed", evidence))
+        rows, next_cursor = self.execution_service.history(administrator, str(project.id), None, 1, "failed")
+        self.assertIsNone(next_cursor)
+        self.assertEqual((job.id, claim.attempt_id), (rows[0][0].id, rows[0][1].id))
+        with self.assertRaises(SafeApiError) as invalid_filter:
+            self.execution_service.history(administrator, str(project.id), None, 1, "unsafe-status")
+        self.assertEqual("validation_error", invalid_filter.exception.code)
+        first_page, cursor = self.execution_service.attempt_evidence(administrator, str(project.id), str(job.id), str(claim.attempt_id), None, 1)
+        self.assertEqual(1, len(first_page))
+        self.assertIsNotNone(cursor)
+        second_page, _ = self.execution_service.attempt_evidence(administrator, str(project.id), str(job.id), str(claim.attempt_id), cursor, 50)
+        self.assertGreaterEqual(len(second_page), 1)
+        classification = self.execution_service.attempt_classification(administrator, str(project.id), str(job.id), str(claim.attempt_id))
+        self.assertEqual("insufficient_evidence", classification.category)
+        child, _, _ = self.execution_service.retry(administrator, str(project.id), str(job.id), "history-retry")
+        parent, children = self.execution_service.retry_lineage(administrator, str(project.id), str(job.id))
+        self.assertIsNone(parent)
+        self.assertEqual([child.id], children)
+        other = self.project_service.create(administrator, "Other History", "other-history")
+        with self.assertRaises(SafeApiError) as denied:
+            self.execution_service.attempt_detail(administrator, str(other.id), str(job.id), str(claim.attempt_id))
+        self.assertEqual("not_found", denied.exception.code)
+
+    def test_definition_history_and_findings_filters_are_project_scoped(self):
+        administrator = self.provisioner.provision(self._principal())
+        project = self.project_service.create(administrator, "Definitions", "definitions")
+        policy = {"allowed_urls": ["https://test.example/qa/index"], "allowed_click_targets": ["#go"], "allowed_fill_targets": [], "allowed_inspect_targets": []}
+        assertion = {"kind": "text_equals", "selector": "#result", "expected_text": "done"}
+        definition, first = self.target_service.create_definition(administrator, str(project.id), "smoke", "verify", policy, assertion)
+        second = self.target_service.add_definition_version(administrator, str(project.id), str(definition.id), "verify again", policy, assertion)
+        definitions, cursor = self.target_service.list_definitions(administrator, str(project.id), None, 1)
+        self.assertEqual([definition.id], [item.id for item in definitions])
+        self.assertIsNone(cursor)
+        current, latest = self.target_service.definition(administrator, str(project.id), str(definition.id))
+        self.assertEqual((definition.id, second.id), (current.id, latest.id))
+        versions, next_cursor = self.target_service.definition_versions(administrator, str(project.id), str(definition.id), None, 1)
+        self.assertEqual([first.id], [item.id for item in versions])
+        self.assertIsNotNone(next_cursor)
+        next_versions, end_cursor = self.target_service.definition_versions(administrator, str(project.id), str(definition.id), next_cursor, 1)
+        self.assertEqual([second.id], [item.id for item in next_versions])
+        self.assertIsNone(end_cursor)
+        for name in ("target-one", "target-two"):
+            self.target_service.create_target(administrator, str(project.id), name, "https://test.example", ["/qa"])
+        targets, target_cursor = self.target_service.list_targets(administrator, str(project.id), None, 1)
+        next_targets, end_cursor = self.target_service.list_targets(administrator, str(project.id), target_cursor, 1)
+        self.assertEqual({"target-one", "target-two"}, {targets[0][0].name, next_targets[0][0].name})
+        self.assertEqual("pending", targets[0][1].approval_state)
+        self.assertIsNone(end_cursor)
+        outsider = self.provisioner.provision(self._principal("oidc:outsider"))
+        other = self.project_service.create(outsider, "Other Definitions", "other-definitions")
+        with self.assertRaises(SafeApiError) as denied_targets:
+            self.target_service.list_targets(administrator, str(other.id), None, 1)
+        self.assertEqual("not_found", denied_targets.exception.code)
+        with self.assertRaises(SafeApiError) as denied_definition:
+            self.target_service.definition(administrator, str(other.id), str(definition.id))
+        self.assertEqual("not_found", denied_definition.exception.code)
+
+        actor, finding_project, job, claim, evidence = self._running_claim_with_evidence()
+        self.assertTrue(self.worker.finalize_failed(claim, "fixture_assertion_failed", evidence))
+        rows, finding_cursor = self.execution_service.findings(actor, str(finding_project.id), None, 1, "insufficient_evidence", "failed")
+        self.assertIsNone(finding_cursor)
+        finding, found_job, found_attempt = rows[0]
+        self.assertEqual((job.id, claim.attempt_id, "R06"), (found_job.id, found_attempt.id, finding.applied_rule_id))
+        with self.assertRaises(SafeApiError) as denied_finding:
+            self.execution_service.findings(actor, str(other.id), None, 1)
+        self.assertEqual("not_found", denied_finding.exception.code)
+
     def test_agent_budget_exhaustion_is_distinct_and_not_an_assertion_defect(self):
         administrator, project, job, claim, evidence = self._running_claim_with_evidence()
         self.assertTrue(self.worker.finalize_agent_budget_exhausted(claim, evidence[:1]))
