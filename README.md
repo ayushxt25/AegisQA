@@ -105,6 +105,10 @@ Browser verification on 2026-12-10 confirmed that an authenticated user can crea
 
 Authenticated callers can create and list projects at `/v1/projects`. Membership management is project-administrator-only. Project, membership, target, and role information is always resolved server-side from the verified OIDC user; clients cannot authorize themselves with request user IDs or roles.
 
+## Project name editing (Stage 3.3.2-A)
+
+Administrators can update a project's name through `PATCH /v1/projects/{project_id}`. The authenticated browser flow was verified for an administrator. A focused disposable PostgreSQL test passed for administrator access, operator/reviewer denial, nonmember isolation, validation, and preservation of project identity, membership and execution history. Focused frontend tests, TypeScript, lint and production build also passed. Non-administrator browser behavior and expired-session handling have not yet been verified live.
+
 ## Durable execution persistence (P1.4-A)
 
 P1.4-A adds PostgreSQL tables and migrations for jobs, one attempt per job, and append-only safe execution events. It does not add execution APIs, workers, browser execution, or automatic retries. Job transitions are `queued → claimed → running → terminal|recovery_required`; attempt transitions are `queued → claimed → starting → running → terminal`. Future worker writes must fence on attempt ID, lease token, active state, and an unexpired database-time lease.

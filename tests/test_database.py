@@ -592,6 +592,36 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
             display_name = connection.execute(text("SELECT display_name FROM users WHERE id = :id"), {"id": user.id}).scalar_one()
         self.assertEqual("Original", display_name)
 
+    def test_project_rename_preserves_identity_and_memberships(self) -> None:
+        admin = self.provisioner.provision(self._principal("oidc:rename-admin"))
+        operator = self.provisioner.provision(self._principal("oidc:rename-operator"))
+        reviewer = self.provisioner.provision(self._principal("oidc:rename-reviewer"))
+        outsider = self.provisioner.provision(self._principal("oidc:rename-outsider"))
+        self.assertEqual(4, len({admin.id, operator.id, reviewer.id, outsider.id}))
+        project = self.project_service.create(admin, "Before", "rename-test")
+        self.project_service.grant(admin, str(project.id), str(operator.id), "operator")
+        self.project_service.grant(admin, str(project.id), str(reviewer.id), "reviewer")
+        job, attempt, _ = self.execution_service.submit(admin, str(project.id), "rename-history", {"schema_version": "1.0.0", "deadline_seconds": 60, "orchestration": {}})
+        before_job, before_attempt, before_events = self.execution_service.detail(admin, str(project.id), str(job.id))
+        history = (before_job.id, before_job.project_id, before_job.status, before_attempt.id, [(event.id, event.category) for event in before_events])
+        before = [(m.id, m.user_id, m.role, m.revoked_at) for m in self.project_service.memberships(admin, str(project.id))]
+        for actor, status in ((operator, 403), (reviewer, 403), (outsider, 404)):
+            with self.assertRaises(SafeApiError) as error:
+                self.project_service.rename(actor, str(project.id), "Denied")
+            self.assertEqual(status, error.exception.status_code)
+        with self.assertRaises(SafeApiError) as error:
+            self.project_service.get_project(outsider, str(project.id))
+        self.assertEqual(404, error.exception.status_code)
+        from backend.routers.projects import ProjectRename
+        for name in (" ", "x" * 256):
+            with self.assertRaises(ValidationError):
+                ProjectRename(name=name)
+        renamed = self.project_service.rename(admin, str(project.id), "After")
+        self.assertEqual((project.id, "After", "rename-test", "active"), (renamed.id, renamed.name, renamed.slug, renamed.status))
+        self.assertEqual(before, [(m.id, m.user_id, m.role, m.revoked_at) for m in self.project_service.memberships(admin, str(project.id))])
+        after_job, after_attempt, after_events = self.execution_service.detail(admin, str(project.id), str(job.id))
+        self.assertEqual(history, (after_job.id, after_job.project_id, after_job.status, after_attempt.id, [(event.id, event.category) for event in after_events]))
+
     def test_project_membership_grant_history_and_administrator_guards(self) -> None:
         administrator = self.provisioner.provision(self._principal())
         operator = self.provisioner.provision(self._principal("oidc:operator"))

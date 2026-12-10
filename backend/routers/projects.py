@@ -3,7 +3,7 @@ import base64
 from typing import Literal, Optional
 from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from backend.auth import get_current_user
 from backend.errors import SafeApiError
 from backend.models import User
@@ -11,6 +11,14 @@ from backend.models import User
 router = APIRouter(prefix="/v1", tags=["projects"])
 Role = Literal["administrator", "operator", "reviewer"]
 class ProjectInput(BaseModel): name: str = Field(min_length=1, max_length=255); slug: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
+class ProjectRename(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=255)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def trim_name(cls, value):
+        return value.strip() if isinstance(value, str) else value
 class MemberInput(BaseModel): user_id: UUID; role: Role
 class ProjectOut(BaseModel): id: str; name: str; slug: str; status: str
 class MemberOut(BaseModel): id: str; user_id: str; role: str; created_at: object; revoked_at: Optional[object]
@@ -32,6 +40,8 @@ def list_projects(request: Request, cursor: Optional[str] = None, limit: int = Q
     items, next_cursor = _service(request).list_projects(user, _cursor(cursor), limit); return ProjectPage(items=[_project(item) for item in items], next_cursor=_encode(next_cursor))
 @router.get("/projects/{project_id}", response_model=ProjectOut)
 def get_project(project_id: UUID, request: Request, user: User = Depends(get_current_user)): return _project(_service(request).get_project(user, str(project_id)))
+@router.patch("/projects/{project_id}", response_model=ProjectOut)
+def rename_project(project_id: UUID, body: ProjectRename, request: Request, user: User = Depends(get_current_user)): return _project(_service(request).rename(user, str(project_id), body.name))
 @router.get("/projects/{project_id}/members", response_model=list[MemberOut])
 def list_members(project_id: UUID, request: Request, user: User = Depends(get_current_user)): return [_member(item) for item in _service(request).memberships(user, str(project_id))]
 @router.post("/projects/{project_id}/members", status_code=201, response_model=MemberOut)

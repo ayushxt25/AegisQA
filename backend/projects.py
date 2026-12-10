@@ -38,6 +38,14 @@ class ProjectService:
             if project is None: raise SafeApiError(404, "not_found", "Resource not found.")
             return project
 
+    def rename(self, actor: User, project_id: str, name: str) -> Project:
+        with self._database.session_scope() as session:
+            self._locked_admin(session, actor, project_id)
+            project = session.get(Project, project_id)
+            project.name = name
+            session.flush()
+            return project
+
     def memberships(self, actor: User, project_id: str):
         self.get_project(actor, project_id, administrator=True)
         with self._database.session_scope() as session:
