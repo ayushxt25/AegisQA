@@ -47,8 +47,8 @@ class ProjectService:
             return project
 
     def memberships(self, actor: User, project_id: str):
-        self.get_project(actor, project_id, administrator=True)
         with self._database.session_scope() as session:
+            self._locked_admin(session, actor, project_id)
             return list(session.scalars(select(ProjectMembership).where(ProjectMembership.project_id == project_id).order_by(ProjectMembership.created_at, ProjectMembership.id)))
 
     def grant(self, actor: User, project_id: str, user_id: str, role: str) -> ProjectMembership:

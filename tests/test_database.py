@@ -17,7 +17,7 @@ from unittest.mock import MagicMock, Mock, patch
 from alembic import command
 from alembic.config import Config
 from pydantic import ValidationError
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DataError, IntegrityError
@@ -621,6 +621,67 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
         self.assertEqual(before, [(m.id, m.user_id, m.role, m.revoked_at) for m in self.project_service.memberships(admin, str(project.id))])
         after_job, after_attempt, after_events = self.execution_service.detail(admin, str(project.id), str(job.id))
         self.assertEqual(history, (after_job.id, after_job.project_id, after_job.status, after_attempt.id, [(event.id, event.category) for event in after_events]))
+
+    def test_last_administrator_guard_directly(self) -> None:
+        admin = self.provisioner.provision(self._principal("oidc:last-admin"))
+        project = self.project_service.create(admin, "Last Admin", "last-admin")
+        with self.project_service._database.session_scope() as session:
+            membership = session.scalar(select(ProjectMembership).where(ProjectMembership.project_id == project.id, ProjectMembership.user_id == admin.id))
+            for next_role in (None, "reviewer"):
+                with self.assertRaises(SafeApiError) as error:
+                    self.project_service._prevent_last_admin(session, str(project.id), membership, next_role)
+                self.assertEqual("last_administrator", error.exception.code)
+
+    def test_membership_list_authorization(self) -> None:
+        admin = self.provisioner.provision(self._principal("oidc:members-owner"))
+        operator = self.provisioner.provision(self._principal("oidc:members-operator"))
+        outsider = self.provisioner.provision(self._principal("oidc:members-outsider"))
+        project = self.project_service.create(admin, "Members", "members-auth")
+        self.project_service.grant(admin, str(project.id), str(operator.id), "operator")
+        self.assertEqual(2, len(self.project_service.memberships(admin, str(project.id))))
+        for actor, status in ((operator, 403), (outsider, 404)):
+            with self.assertRaises(SafeApiError) as error:
+                self.project_service.memberships(actor, str(project.id))
+            self.assertEqual(status, error.exception.status_code)
+        with self.assertRaises(SafeApiError) as error:
+            self.project_service.revoke(admin, str(project.id), str(admin.id))
+        self.assertEqual(403, error.exception.status_code)
+
+    def test_membership_list_serializes_with_revocation(self) -> None:
+        from threading import Event
+        from sqlalchemy import event
+        owner = self.provisioner.provision(self._principal("oidc:list-owner"))
+        admin = self.provisioner.provision(self._principal("oidc:list-admin"))
+        project = self.project_service.create(owner, "List Lock", "list-lock")
+        self.project_service.grant(owner, str(project.id), str(admin.id), "administrator")
+        started = Event()
+        def on_query(conn, cursor, statement, parameters, context, executemany):
+            if "FROM projects" in statement and "FOR UPDATE" in statement:
+                cursor.execute("SET LOCAL lock_timeout = '5s'")
+                started.set()
+        def read_members():
+            try:
+                self.project_service.memberships(admin, str(project.id))
+                return None
+            except SafeApiError as error:
+                return error.status_code
+        with self.engine.connect() as connection:
+            transaction = connection.begin()
+            connection.execute(text("SET LOCAL lock_timeout = '5s'"))
+            connection.execute(text("SELECT id FROM projects WHERE id = :id FOR UPDATE"), {"id": project.id})
+            connection.execute(text("UPDATE project_memberships SET revoked_at = CURRENT_TIMESTAMP WHERE project_id = :project AND user_id = :user"), {"project": project.id, "user": admin.id})
+            event.listen(self.engine, "before_cursor_execute", on_query)
+            try:
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    result = executor.submit(read_members)
+                    try:
+                        self.assertTrue(started.wait(5))
+                    finally:
+                        transaction.commit()
+                    self.assertEqual(404, result.result(timeout=5))
+            finally:
+                event.remove(self.engine, "before_cursor_execute", on_query)
+                if transaction.is_active: transaction.rollback()
 
     def test_project_membership_grant_history_and_administrator_guards(self) -> None:
         administrator = self.provisioner.provision(self._principal())

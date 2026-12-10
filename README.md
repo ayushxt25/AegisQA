@@ -109,6 +109,12 @@ Authenticated callers can create and list projects at `/v1/projects`. Membership
 
 Administrators can update a project's name through `PATCH /v1/projects/{project_id}`. The authenticated browser flow was verified for an administrator. A focused disposable PostgreSQL test passed for administrator access, operator/reviewer denial, nonmember isolation, validation, and preservation of project identity, membership and execution history. Focused frontend tests, TypeScript, lint and production build also passed. Non-administrator browser behavior and expired-session handling have not yet been verified live.
 
+Project archiving (Stage 3.3.2-B) remains blocked pending worker concurrency verification and a safe lock-order and lease-clock refactor. The potential deadlock and stale-clock risks have not yet been reproduced by a PostgreSQL concurrency test; no archive endpoint or lifecycle enforcement has been implemented.
+
+## Read-only members viewer (Stage 3.3.3-A)
+
+Project administrators can view membership UUIDs, roles, and active or revoked status. The administrator browser flow was verified, including the current user's role, status, UUID, and navigation. PostgreSQL membership checks (4 tests), frontend tests (3), TypeScript, and production build passed; lint passed with two existing warnings. Non-administrator direct-page access, revoked-entry rendering, and expired-session behavior have not yet been verified live. Memberships are UUID-only and unpaginated.
+
 ## Durable execution persistence (P1.4-A)
 
 P1.4-A adds PostgreSQL tables and migrations for jobs, one attempt per job, and append-only safe execution events. It does not add execution APIs, workers, browser execution, or automatic retries. Job transitions are `queued → claimed → running → terminal|recovery_required`; attempt transitions are `queued → claimed → starting → running → terminal`. Future worker writes must fence on attempt ID, lease token, active state, and an unexpired database-time lease.

@@ -1,5 +1,6 @@
 export type Page<T> = { items: T[]; next_cursor: string | null };
 export type Project = { id: string; name: string; slug: string; status: string };
+export type Member = { id: string; user_id: string; role: string; created_at: string; revoked_at: string | null };
 export type CurrentUser = { id: string; email: string; display_name: string; status: string };
 export type TargetVersion = { id: string; version: number; origin: string; path_prefixes: string[]; approval_state: string };
 export type Target = { id: string; name: string; status: string; created_at: string; latest_version: TargetVersion | null };
