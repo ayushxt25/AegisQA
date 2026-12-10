@@ -97,6 +97,10 @@ Local verification reported successful Keycloak login, FastAPI `/v1/me` and `/v1
 
 The earlier intermittent `token_invalid` cause remains unconfirmed. A previously rendered workspace layout may remain visible until refresh after session expiry; API access remains server-authorized. Application logout deletes the local session but does not terminate Keycloak SSO. Remote-target execution remains disabled.
 
+## Project creation (Stage 3.3.1)
+
+Browser verification on 2026-12-10 confirmed that an authenticated user can create a project, is redirected to its detail page, and sees the active project in the project list. A duplicate slug is rejected with a clear conflict message. PostgreSQL verification confirmed that the creator has an active `administrator` membership. The creation service writes the project and membership in the same transaction.
+
 ## Project APIs (P1.3-B)
 
 Authenticated callers can create and list projects at `/v1/projects`. Membership management is project-administrator-only. Project, membership, target, and role information is always resolved server-side from the verified OIDC user; clients cannot authorize themselves with request user IDs or roles.
